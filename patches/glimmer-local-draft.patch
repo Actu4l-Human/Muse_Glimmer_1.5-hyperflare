@@ -1,0 +1,12 @@
+diff --git a/hyperflare_recipes/recipes/muse_glimmer/recipe.py b/hyperflare_recipes/recipes/muse_glimmer/recipe.py
+--- a/hyperflare_recipes/recipes/muse_glimmer/recipe.py
++++ b/hyperflare_recipes/recipes/muse_glimmer/recipe.py
+@@ -47,7 +47,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_gr
+ 
+         draft_snapshot = Path(snapshot_download(
+             REPOSITORY, revision=REVISION, cache_dir=plan.hub_cache,
+-            allow_patterns=SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
++            allow_patterns=SINGLE_FILE_DRAFT_ALLOW_PATTERNS, local_files_only=True,
+         ))
+     config = PreparationConfig(
+         draft_snapshot=draft_snapshot,

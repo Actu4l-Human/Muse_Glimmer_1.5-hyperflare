@@ -1,0 +1,10 @@
+# Workstation-local state, build products, and credentials
+.env
+.env.*
+!.env.example
+work/
+__pycache__/
+*.log
+*.pem
+*.safetensors
+*.safetensors/
