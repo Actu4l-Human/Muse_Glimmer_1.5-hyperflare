@@ -1,9 +1,15 @@
 """Offline tests for semantic grading, retrieval coverage and safe receipts."""
+from contextlib import redirect_stderr, redirect_stdout
+from importlib.util import find_spec
+from io import StringIO
 import json
 import unittest
 from unittest.mock import patch
 
 from client import ClientError
+from numerical import MIN_COSINE, compare_logits
+from parity_trace import (FirstRow, LAYER_COMPONENTS, ParityTrace, compare_vectors, reference_layer,
+                          single_key_value, summarize_components)
 import qualify
 
 
@@ -178,3 +184,99 @@ class QualificationTests(unittest.TestCase):
             qualify.comparison(native, speculative | {'settings': {'effort': 'high'}})
         with self.assertRaisesRegex(ValueError, 'settings and matched tasks'):
             qualify.comparison(native, speculative | {'rows': speculative['rows'][:1]})
+
+
+class NumericalTraceTests(unittest.TestCase):
+    def test_trace_needs_explicit_numerical_opt_in_and_supports_dry_run(self):
+        with redirect_stderr(StringIO()) as error, self.assertRaises(SystemExit) as stopped:
+            qualify.main(['--numerical-mode', 'trace', '--dry-run'])
+        self.assertEqual(stopped.exception.code, 2)
+        self.assertIn('--numerical-mode requires --numerical', error.getvalue())
+        with redirect_stdout(StringIO()) as output:
+            status = qualify.main(['--numerical', '--numerical-mode', 'trace', '--dry-run'])
+        self.assertEqual(status, 0)
+        self.assertIn('numerical qualification (trace)', output.getvalue())
+
+    def test_first_small_difference_is_not_mislabeled_as_below_cosine_landmark(self):
+        rows = [dict(component='embedding', finite=True, different_values=0, cosine=1.0),
+                dict(layer_index_0_based=0, component='q_projection', finite=True, different_values=1, cosine=0.999),
+                dict(layer_index_0_based=0, component='attention', finite=False),
+                dict(layer_index_0_based=1, component='input_norm', finite=True, different_values=8, cosine=0.8)]
+        trace = summarize_components(rows, MIN_COSINE)
+        self.assertEqual(trace['first_deviation'], {'layer_index_0_based': 0, 'component': 'q_projection'})
+        self.assertEqual(trace['first_below_logit_cosine_or_invalid'],
+                         {'layer_index_0_based': 0, 'component': 'attention'})
+
+    @unittest.skipUnless(find_spec('torch'), 'requires exporter PyTorch (CPU only)')
+    def test_strict_logits_gate_requires_both_top1_and_cosine(self):
+        import torch
+
+        single_peak = torch.tensor([1.0, 0.0, 0.0])
+        different_shape = compare_logits('strict', 1, torch.tensor([0.8, 0.7, 0.2]), single_peak)
+        self.assertTrue(different_shape['top1_match'])
+        self.assertFalse(different_shape['passed'])
+        close_peaks = compare_logits('strict', 1, torch.tensor([0.98, 1.0, 0.0]), torch.tensor([1.0, 0.98, 0.0]))
+        self.assertFalse(close_peaks['top1_match'])
+        self.assertGreaterEqual(close_peaks['cosine'], MIN_COSINE)
+        self.assertFalse(close_peaks['passed'])
+
+    @unittest.skipUnless(find_spec('torch'), 'requires exporter PyTorch (CPU only)')
+    def test_single_key_probe_checks_gqa_head_mapping_and_handles_zero_and_nonfinite(self):
+        import torch
+
+        values = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+        correct = torch.tensor([[1.0, 2.0], [1.0, 2.0], [3.0, 4.0], [3.0, 4.0]]).flatten()
+        expected = single_key_value(values.flatten(), head_dim=2, groups=2)
+        self.assertEqual(compare_vectors(correct, expected)['different_values'], 0)
+        interleaved = values.repeat(2, 1).flatten()
+        self.assertEqual(compare_vectors(interleaved, expected)['different_values'], 4)
+        self.assertGreater(compare_vectors(interleaved, expected)['relative_l2_error'], 0.0)
+        zero = torch.zeros_like(expected)
+        self.assertEqual(compare_vectors(zero, zero)['cosine'], 1.0)
+        self.assertIsNone(compare_vectors(correct, zero)['relative_l2_error'])
+        corrupt = correct.clone()
+        corrupt[0] = float('nan')
+        self.assertEqual(json.dumps(compare_vectors(corrupt, expected), allow_nan=False), '{"finite": false}')
+
+    @unittest.skipUnless(find_spec('torch') and find_spec('hyperflare_recipes'), 'requires exporter recipes (CPU only)')
+    def test_nvfp4_scale_math_diverges_on_a_block_scale_rounding_tie(self):
+        import torch
+
+        # The micro expression rounds exactly to the E4M3 midpoint 1.5625.
+        # FlashInfer's intermediate FP32 amax * (1/6) rounds up, selecting 1.625 instead of 1.5.
+        values = torch.zeros(16, dtype=torch.bfloat16)
+        values[0] = 3.125
+        trace = ParityTrace()
+        trace.compare_scaling(0, 'mlp.up_proj', values, torch.tensor(1 / 3, dtype=torch.float32))
+        row, = trace.quantization
+        self.assertEqual(row['different_values'], 1)
+        self.assertAlmostEqual(row['max_absolute_error'], 0.25, places=6)
+
+    @unittest.skipUnless(find_spec('torch') and find_spec('transformers'), 'requires exporter Transformers (CPU only)')
+    def test_reference_trace_observes_real_causal_first_row_not_the_last_row(self):
+        import torch
+        from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerTextConfig
+        from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerTextDecoderLayer
+
+        cfg = MuseGlimmerTextConfig(hidden_size=16, intermediate_size=32, num_hidden_layers=1,
+                                    num_attention_heads=4, num_key_value_heads=2, head_dim=4,
+                                    layer_types=['full_attention'], layer_rope_theta=[0],
+                                    rope_parameters={'rope_type': 'default', 'rope_theta': 10000.0})
+        cfg._attn_implementation = 'eager'
+        generator = torch.Generator().manual_seed(42)
+        values = torch.randn((1, 5, 16), generator=generator)
+        causal = torch.zeros(5, 5).masked_fill(torch.ones(5, 5, dtype=torch.bool).triu(1), float('-inf'))
+        tape = FirstRow()
+        with torch.no_grad():
+            layer = MuseGlimmerTextDecoderLayer(cfg, 0).eval()
+            for p in layer.parameters():
+                p.copy_(torch.randn(p.shape, generator=generator) / 8)
+            with reference_layer(tape, layer, 0):
+                hidden = layer(values, attention_mask=causal[None, None])
+            plain = layer(values, attention_mask=causal[None, None])
+        self.assertEqual(set(tape.rows), {(0, component) for component in LAYER_COMPONENTS})
+        self.assertTrue(torch.equal(hidden, plain))
+        self.assertTrue(torch.equal(tape.rows[0, 'layer_residual'], plain[0, 0]))
+        self.assertFalse(torch.equal(tape.rows[0, 'layer_residual'], plain[0, -1]))
+        attention, v = (tape.rows[0, name] for name in ('attention', 'v_projection'))
+        self.assertTrue(torch.equal(attention, single_key_value(v, cfg.head_dim, groups=2)))

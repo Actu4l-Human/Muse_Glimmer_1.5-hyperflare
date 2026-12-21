@@ -12,6 +12,7 @@ import sys
 
 from checkpoint import TARGET
 from client import Client, ClientError, EFFORTS, safe_row
+from numerical import NUMERICAL_MODES
 from receipts import write_receipt
 
 
@@ -457,7 +458,8 @@ def main(argv=None):
                       help='compare two Hyperflare receipts; accepts operator labels, not token identity')
     mode.add_argument('--numerical', action='store_true', help='opt in to real GPU target-only logits checks; '
                       'stop serving first and use the installed exporter and verified local checkpoint')
-    p.add_argument('--numerical-mode', choices=('short', 'long', 'both'), default=None)
+    p.add_argument('--numerical-mode', choices=NUMERICAL_MODES,
+                   help='trace adds first-row layer diagnostics to the strict short checks')
     p.add_argument('--quick', action='store_true', help='small suite with 512-token retrieval by default')
     p.add_argument('--sizes', type=parse_sizes, help='comma-separated prepared prompt-token budgets')
     p.add_argument('--effort', choices=EFFORTS, default='low')
@@ -482,8 +484,9 @@ def main(argv=None):
     if not (args.compare or args.numerical) and (base_cases + per_size * len(sizes)) * args.reps > MAX_RESULTS:
         p.error(f'qualification is limited to {MAX_RESULTS} requests; reduce --sizes or --reps')
     if args.dry_run or os.environ.get('DRY_RUN') == '1':
-        print('Would run', 'numerical qualification' if args.numerical else
-              'receipt comparison' if args.compare else f'{args.backend} behavioral qualification')
+        print('Would run', 'numerical qualification (trace)' if args.numerical_mode == 'trace' else
+              'numerical qualification' if args.numerical else 'receipt comparison' if args.compare else
+              f'{args.backend} behavioral qualification')
         return 0
     try:
         if args.numerical:

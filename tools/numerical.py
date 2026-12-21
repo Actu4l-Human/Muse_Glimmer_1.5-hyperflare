@@ -2,7 +2,8 @@
 # Adapted from recipes/qualify/glimmer_text.py at bootstrap.RECIPES.
 """Offline target-only Glimmer logits probes with a checkpoint-native reference."""
 import argparse
-from dataclasses import replace
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 import json
 import math
 import os
@@ -17,6 +18,7 @@ from receipts import write_receipt
 
 
 MIN_COSINE = 0.99
+NUMERICAL_MODES = ('short', 'long', 'both', 'trace')
 EXECUTION_MODE = 'target_only_tp1_bf16_kv_uncompiled_forwards'
 
 
@@ -48,7 +50,19 @@ def launch(mode, receipt):
     return status if status >= 0 else 128 - status
 
 
-def reference(snapshot, tokens, positions, device):
+@dataclass
+class _ReferenceForward:
+    path: str | None
+    positions: tuple
+    tape: object
+    scale_math: str
+    position_ids: object
+    rotary: object
+    masks: dict
+    hidden: object
+
+
+def reference(snapshot, tokens, positions, device, *, trace=None):
     """Layer-streamed Transformers reference, projecting only the observed positions."""
     import torch
     from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
@@ -74,20 +88,43 @@ def reference(snapshot, tokens, positions, device):
         rows[token] = decode_nvfp4(reader.read(base + '.weight', extent),
                                   reader.read(base + '.weight_scale', extent), scale).bfloat16()
     embeddings = torch.cat([rows[token] for token in tokens])[None]
-    hidden = MuseGlimmerRMSNorm(eps=cfg.rms_norm_eps, with_scale=False)(embeddings)
-    pos = torch.arange(len(tokens), device=device)[None]
-    rotary = MuseGlimmerTextRotaryEmbedding(cfg).to(device)(hidden, pos)
-    kwargs = dict(config=cfg, inputs_embeds=hidden, attention_mask=None, past_key_values=None, position_ids=pos)
-    masks = {'full_attention': create_causal_mask(**kwargs),
-             'sliding_attention': create_sliding_window_causal_mask(**kwargs)}
+    embedding_norm = MuseGlimmerRMSNorm(eps=cfg.rms_norm_eps, with_scale=False)
+    rotary_embedding = MuseGlimmerTextRotaryEmbedding(cfg).to(device)
+    plans = [(None, len(tokens), positions, 'micro')]
+    if trace is not None:
+        from parity_trace import reference_layer
+
+        trace.layer_types = tuple(cfg.layer_types)
+        trace.head_dim = cfg.head_dim
+        trace.head_groups = cfg.num_attention_heads // cfg.num_key_value_heads
+        plans = [(trace.REFERENCE_FIVE, len(tokens), positions, 'micro'),
+                 (trace.REFERENCE_ONE, 1, (1,), 'micro'),
+                 (trace.REFERENCE_FLASHINFER, 1, (1,), 'flashinfer')]
+    states = []
+    for path, count, selected, scale_math in plans:
+        tape = None if trace is None else trace.tapes[path]
+        inputs = embeddings[:, :count]
+        hidden = embedding_norm(inputs)
+        if tape is not None:
+            tape.record(None, 'embedding', inputs[0, 0])
+            tape.record(None, 'embedding_norm', hidden[0, 0])
+        pos = torch.arange(count, device=device)[None]
+        rotary = rotary_embedding(hidden, pos)
+        kwargs = dict(config=cfg, inputs_embeds=hidden, attention_mask=None, past_key_values=None, position_ids=pos)
+        masks = {'full_attention': create_causal_mask(**kwargs),
+                 'sliding_attention': create_sliding_window_causal_mask(**kwargs)}
+        states.append(_ReferenceForward(path, selected, tape, scale_math, pos, rotary, masks, hidden))
 
     class Projection(torch.nn.Module):
-        def __init__(self, name):
+        def __init__(self, name, index, component):
             super().__init__()
             self.data = read_nvfp4_projection(reader, name)
+            self.layer_index, self.component = index, component
 
         def forward(self, values):
-            return nvfp4_linear_reference(values, self.data).bfloat16()
+            if trace is not None and active.path == trace.REFERENCE_ONE:
+                trace.compare_scaling(self.layer_index, self.component, values[0, 0], self.data.input_scale)
+            return nvfp4_linear_reference(values, self.data, quant_scale_math=active.scale_math).bfloat16()
 
     for i in range(cfg.num_hidden_layers):
         with torch.device('meta'):
@@ -96,25 +133,40 @@ def reference(snapshot, tokens, positions, device):
         for path, module in list(layer.named_modules()):
             if isinstance(module, torch.nn.Linear):
                 owner, _, key = path.rpartition('.')
-                setattr(layer.get_submodule(owner), key, Projection(f'{root}.{path}'))
+                setattr(layer.get_submodule(owner), key, Projection(f'{root}.{path}', i, path))
         reader.install(layer, root)
-        hidden = layer.eval()(hidden, attention_mask=masks[cfg.layer_types[i]], position_ids=pos,
-                              position_embeddings=rotary if cfg.layer_rope_theta[i] else None)
+        layer.eval()
+        for active in states:
+            with nullcontext() if active.tape is None else reference_layer(active.tape, layer, i):
+                active.hidden = layer(active.hidden, attention_mask=active.masks[cfg.layer_types[i]],
+                                      position_ids=active.position_ids,
+                                      position_embeddings=active.rotary if cfg.layer_rope_theta[i] else None)
         del layer
         if i % 8 == 7:
             print('Reference layers', i + 1, file=sys.stderr, flush=True)
     norm = MuseGlimmerRMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
     norm.weight = torch.nn.Parameter(reader.read(prefix + '.norm.weight'), requires_grad=False)
-    hidden = norm(hidden[0, [p - 1 for p in positions]])
-    logits = []
+    normalized = []
+    for active in states:
+        hidden = norm(active.hidden[0, [p - 1 for p in active.positions]])
+        if active.tape is not None:
+            active.tape.record(None, 'final_norm', hidden[0])
+        normalized.append(hidden)
+    logits = [[] for _ in normalized]
     gain = reader.read('lm_head.weight_scale_2')
     for start in range(0, cfg.vocab_size, 4096):
         extent = slice(start, min(start + 4096, cfg.vocab_size))
         weights = Nvfp4Projection(reader.read('lm_head.weight', extent),
                                   reader.read('lm_head.weight_scale', extent), gain, None)
-        values = nvfp4_linear_reference(hidden, weights).bfloat16() * cfg.output_multiplier
-        logits.append((torch.tanh(values / cfg.final_logit_softcapping) * cfg.final_logit_softcapping).float().cpu())
-    return dict(zip(positions, torch.cat(logits, dim=-1).unbind(0)))
+        for hidden, chunks in zip(normalized, logits, strict=True):
+            values = nvfp4_linear_reference(hidden, weights).bfloat16() * cfg.output_multiplier
+            chunks.append((torch.tanh(values / cfg.final_logit_softcapping) * cfg.final_logit_softcapping).float().cpu())
+    expected = dict(zip(positions, torch.cat(logits[0], dim=-1).unbind(0), strict=True))
+    if trace is not None:
+        trace.logits[trace.REFERENCE_FIVE] = expected[1]
+        for active, chunks in zip(states[1:], logits[1:], strict=True):
+            trace.logits[active.path] = torch.cat(chunks, dim=-1)[0]
+    return expected
 
 
 def forward_plans(token_count, *, long):
@@ -125,8 +177,8 @@ def forward_plans(token_count, *, long):
         ('decode2' if end % 2 == 0 else 'decode1', end - 1, end) for end in range(2, token_count + 1)))
 
 
-def observe(model, tokens, single, steps):
-    """Observe the last-position logit row for each real target-only forward."""
+def observe(model, tokens, single, steps, *, trace=None):
+    """Observe strict last-position logits, with optional first-row trace taps."""
     import torch
     from ignition.components.sampling import RequestAdmission, RUNNING
     from hyperflare_recipes.recipes.muse_glimmer.config import PAGE_TOKENS
@@ -138,13 +190,16 @@ def observe(model, tokens, single, steps):
     pool = forwards['decode1'].decoder.pool
     requests = forwards['decode1'].batch.requests
 
-    def reset():
+    if trace is not None:
+        from parity_trace import runtime_forward
+
+    def reset(prompt_ids=tokens):
         pool.clear_for_preparation()
         requests.generation.zero_()
         requests.status.zero_()
         requests.error_code.zero_()
         requests.pending_token.fill_(-1)
-        requests.admit(0, RequestAdmission(generation=1, seed=17, max_new_tokens=8192), tokens)
+        requests.admit(0, RequestAdmission(generation=1, seed=17, max_new_tokens=8192), prompt_ids)
         for key in ('row_generations', 'request_state_rows', 'query_lengths', 'token_ids', 'frame_index',
                     'logprob_requested', 'logprob_token_id_counts'):
             buffers[key].zero_()
@@ -158,7 +213,7 @@ def observe(model, tokens, single, steps):
         n = (len(tokens) + PAGE_TOKENS - 1) // PAGE_TOKENS
         buffers['page_tables'][0, :n].copy_(torch.arange(n, device='cuda', dtype=torch.int32))
 
-    def run(name, start, end):
+    def run(name, start, end, path=None):
         ids = tokens[start:end]
         buffers['query_lengths'][0] = len(ids)
         buffers['submission_sequence'].fill_(end)
@@ -166,23 +221,57 @@ def observe(model, tokens, single, steps):
             buffers['token_ids'][:len(ids)].copy_(torch.tensor(ids, device='cuda'))
         else:
             requests.pending_token[0] = ids[0]
-        result = forwards[name].observe()
+        forward = forwards[name]
+        keep_first_hidden = path is not None and end - start > 1
+        context = nullcontext() if path is None else runtime_forward(
+            trace.tapes[path], forward.decoder, keep_first_hidden=keep_first_hidden)
+        with context as first_hidden:
+            result = forward.observe()
         torch.cuda.synchronize()
         if (result['target.token_ids'][:len(ids)].tolist() != ids
                 or result['target.positions'][:len(ids)].tolist() != list(range(start, end))
                 or int(requests.status[0]) != RUNNING or int(requests.consumed_tokens[0]) != end):
             raise RuntimeError(f'{name} did not consume expected target tokens at input positions {start + 1}–{end}')
-        return result['target.logits'][0].float().cpu()
+        logits = result['target.logits'][0].float().cpu()
+        if path is not None:
+            actual_positions = result['target.positions']
+            if (actual_positions.numel() != forward.batch.tokens or int(result['target.live_counts'][0]) != len(ids)
+                    or not bool((actual_positions[len(ids):] == -1).all())):
+                raise RuntimeError(f'{name} did not expose the expected packed live and padded trace rows')
+            if keep_first_hidden:
+                # The real five-token forward samples only the last row. Use its prepared one-row
+                # norm/head on the actual first hidden row, without changing request/sample metadata.
+                hidden, = first_hidden
+                decoder = forward.decoder
+                normalized = decoder.norm(hidden).contiguous()
+                first = torch.tanh(decoder.head(normalized) * decoder.output_multiplier / decoder.softcap)
+                first_logits = (first[0] * decoder.softcap).float().cpu()
+                source = 'first_hidden_reprojected_with_prepared_head'
+            else:
+                normalized, first_logits = result['target.hidden'], logits
+                source = 'observed_forward'
+            trace.tapes[path].record(None, 'final_norm', normalized[0])
+            trace.logits[path] = first_logits
+            trace.forwards[path] = {'graph': name, 'first_position_1_based': start + 1,
+                                    'valid_input_rows': len(ids), 'prepared_input_rows': forward.batch.tokens,
+                                    'logits_source': source}
+        return logits
 
     reset()
-    whole = run(*single)
+    whole = run(*single, path=None if trace is None else trace.PREFILL_FIVE)
     reset()
     observed = {}
     for i, (name, start, end) in enumerate(steps):
         # No pending output token may be sampled before the next prefill chunk.
         next_is_prefill = i + 1 < len(steps) and steps[i + 1][0].startswith('prefill')
         buffers['sample_enabled'].fill_(int(not next_is_prefill))
-        observed[end] = run(name, start, end)
+        observed[end] = run(name, start, end, trace.PREFILL_ONE if trace is not None and i == 0 else None)
+    if trace is not None:
+        # PreparedBatch validates a RUNNING slot and valid pending token, not consumed_tokens > 0.
+        # Admit an empty prompt, inject the known token, and require accepted position-zero decode.
+        reset(prompt_ids=())
+        buffers['sample_enabled'].zero_()
+        run('decode1', 0, 1, trace.DECODE_ONE)
     return whole, observed
 
 
@@ -218,6 +307,13 @@ def run_mode(snapshot, config, tokenizer, mode):
 
     long = mode == 'long'
     tokens = tokenizer.encode('The capital of France is', add_special_tokens=False).ids
+    trace = None
+    if mode == 'trace':
+        from parity_trace import ParityTrace
+
+        if len(tokens) != 5:
+            raise RuntimeError('first-row trace requires the pinned five-token probe')
+        trace = ParityTrace()
     if long:
         pattern = tokenizer.encode('A train travels from London to Paris. ', add_special_tokens=False).ids
         repeat = 4096 - len(tokens)
@@ -225,7 +321,7 @@ def run_mode(snapshot, config, tokenizer, mode):
     single, steps = forward_plans(len(tokens), long=long)
     positions = tuple(end for _, _, end in steps)
     with torch.no_grad():
-        expected = reference(snapshot, tokens, positions, torch.device('cuda'))
+        expected = reference(snapshot, tokens, positions, torch.device('cuda'), trace=trace)
         torch.cuda.empty_cache()
         params = replace(RECIPE.parameters, speculation=None, max_concurrency=2, prefill_chunk=4096 if long else 128,
                          autotune_effort='off', compiled_forwards=False, compile_workers=2)
@@ -233,24 +329,27 @@ def run_mode(snapshot, config, tokenizer, mode):
                                  kernel_cache=config.directory('kernel_cache'), headroom_bytes=10 << 30,
                                  kv_cache_dtype='bf16')
         with prepare(snapshot, opts) as model:
-            whole, observed = observe(model, tokens, single, steps)
+            whole, observed = observe(model, tokens, single, steps, trace=trace)
     step_path = 'chunked_prefill' if long else 'incremental_decode'
     final = len(tokens)
     differences = [compare_logits('single_prefill/reference', final, whole, expected[final]),
                    *(compare_logits(f'{step_path}/reference', i, observed[i], expected[i]) for i in positions),
                    compare_logits(f'single_prefill/{step_path}', final, whole, observed[final])]
     paths = {'single_prefill': (single,), step_path: steps}
-    return {'mode': mode, 'execution_mode': EXECUTION_MODE, 'prompt_tokens': final,
-            'reference_positions_1_based': list(positions), 'differences': differences,
-            'observed_forwards': {path: [{'graph': graph, 'first_position_1_based': start + 1,
-                                          'last_position_1_based': end} for graph, start, end in runs]
-                                  for path, runs in paths.items()},
-            'passed': all(row['passed'] for row in differences)}
+    result = {'mode': mode, 'execution_mode': EXECUTION_MODE, 'prompt_tokens': final,
+              'reference_positions_1_based': list(positions), 'differences': differences,
+              'observed_forwards': {path: [{'graph': graph, 'first_position_1_based': start + 1,
+                                            'last_position_1_based': end} for graph, start, end in runs]
+                                    for path, runs in paths.items()},
+              'passed': all(row['passed'] for row in differences)}
+    if trace is not None:
+        result['trace'] = trace.summarize(compare_logits, MIN_COSINE)
+    return result
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('mode', choices=('short', 'long', 'both'))
+    p.add_argument('mode', choices=NUMERICAL_MODES)
     p.add_argument('--receipt', type=Path)
     args = p.parse_args(argv)
     if (Path(sys.prefix).resolve() != (bootstrap.TOOLS / 'exporter/venv').resolve()
