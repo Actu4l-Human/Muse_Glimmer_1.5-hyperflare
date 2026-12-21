@@ -32,6 +32,9 @@ Use `./start.sh --profile NAME` or `FLARE_PROFILE=NAME`. To change exports, stop
 | `prefill4k` / `prefill8k` | 15 | 16 | fixed | 4096 / 8192 |
 | `native` | none | — | non-speculative | 2048 |
 | `pdl` / `splitk` / `fp8` | 15 | 16 | fixed, experimental | 2048 |
+| `tuned-window` / `projection` / `distilled` | 15 | 16 | fixed, control geometry | 2048 |
+| `solo` / `swiglu` / `window` / `norm-rope` / `fused` | 15 | 16 | fixed, one slot | 256 |
+| `calibrated` / `selector` | 15 | 16 | fixed, one slot, draft-only changes | 256 |
 
 Adaptive variants use the same signed graphs with Flare's load-time verification switch. A full-width round needs one target row plus the proposed drafts per participating request. Adaptive verification can pack shorter prefixes; **capacity alone is not a throughput prediction**. The managed launcher records each distinct export separately by its graph settings, checkpoint, assistant, exporter and pinned build inputs. A failed export does not publish its record. Existing pre-profile control installs remain usable with the matching original pins. To roll back: `./stop.sh` then `PREPARE=0 ./start.sh --profile control`. Keep old cache entries and their companions intact.
 
@@ -51,6 +54,45 @@ These profiles require the **managed** exporter and a separate signed export eac
 # With serving stopped, build only the candidate you want to test.
 scripts/prepare.sh --profile pdl
 PREPARE=0 scripts/benchmark-matrix.sh --profiles control,pdl,control --clients 1,4 --modes decode,quality --quick-quality
+```
+
+### Matched experiments on the tuned control
+
+[Matched single-user results](BENCHMARKS.md#matched-single-user-trials) favor keeping `control`: both kernel experiments gained less than 1% in decode-only throughput and the assistant update was slower. The [SM121 replay](BENCHMARKS.md#sm121-projection-replay) reproduced the first token with matched kernels and normalization shapes, but the independent numerical check still fails.
+
+These three opt-in exports keep the original four slots, prefill sizes, BF16 KV and autotuning policy. Set `PARALLEL=1` **at runtime** for the single-user comparison. Each profile has a separate core and kernel cache. On first export it copies matching local b12x tuning decisions, not compiled code; missing or incompatible decisions are tuned normally. Prepare `control` first if you want to reuse its choices.
+
+- `tuned-window` stages live sliding-window keys and values together during eligible single-request verification. Other shapes keep the original staging.
+- `projection` uses compact scale staging for the GB10 target MLP's 16-row NVFP4 gate/up and down projections. The microbenchmark below checks layer-zero BF16 outputs against control tactics at three input magnitudes and times four occupancy choices. It does not measure generation.
+- `distilled` folds a rank-eight update into the assistant's BF16 successor table at export. It does not edit either checkpoint or add a model to the serving loop. The factors in `tools/distilled.json` are bound to the two revisions and the recipe. The separate fit command writes new factors to the path you supply; it does not install them.
+
+```sh
+# Stop serving first. Use a fresh path for each receipt.
+scripts/projections.sh --receipt work/projections.json
+scripts/prepare.sh --profile tuned-window
+scripts/prepare.sh --profile projection
+scripts/prepare.sh --profile distilled
+PARALLEL=1 PREPARE=0 scripts/benchmark-matrix.sh --clients 1 --tokens 128 --reps 3 \
+  --profiles control,tuned-window,projection,distilled,control
+```
+
+### Single-user experiments
+
+These are opt-in **one-slot exports**, not switches for the original core. Use `PARALLEL=1` if `.env` sets a higher value. All use BF16 KV, 256-token prefill chunks, a two-graph speculation budget and heuristic kernel selection with autotuning off. Compare them to `solo` to isolate the change. Compare to `control` to decide whether to switch: it has different graph geometry, prefill and tuning even when limited to one request.
+
+- `swiglu` packs the BF16-rounded SiLU product directly into the NVFP4 down projection. `window` stages both K and V for the live part of the sliding window during verification, including padding of the last page. `norm-rope` fuses Q/K normalization with rotary embedding and post-sublayer normalization with residual addition. `fused` combines these three, not the draft changes.
+- `calibrated` adjusts only the proposal temperature (×0.85). `selector` instead adjusts 256 successor-codebook channels fitted to this uncensored target on eight separate synthetic prompts. It is a small assistant adapter, not a retrained 30B model. Both sample and verify with the modified proposal probabilities. Neither changes target sampling settings, target weights or the downloaded assistant.
+
+```sh
+# Stop serving first. Prepare just the profiles you want to try.
+scripts/prepare.sh --profile solo
+scripts/prepare.sh --profile window
+PARALLEL=1 PREPARE=0 scripts/benchmark-matrix.sh --profiles control,solo,window,control \
+  --clients 1 --modes decode --reps 3 --tokens 128 --seed 9187
+PARALLEL=1 PREPARE=0 scripts/benchmark-matrix.sh --profiles control,solo,window \
+  --clients 1 --modes quality --reps 1 --sizes 1024,8192 --answer-tokens 1024 --seed 9187
+# After testing, use the existing default again:
+PREPARE=0 ./start.sh --profile control
 ```
 
 ## Response quality
@@ -93,6 +135,26 @@ Each matrix profile gets its own temporary disk cache when enabled; only that pr
 - **Numerical qualification** requires the local verified snapshot, idle GPU and managed exporter. It compares target-only, uncompiled BF16-KV forwards against a layer-streamed Transformers NVFP4 reference at every short position and at 2,048/4,096 tokens. It fails on nonfinite logits, any top-1 mismatch or cosine below 0.99. Use `--numerical-mode short` or `long` to isolate a failure. This does not validate compiled graph replay, the draft model or FP8 KV.
 
 In Hyperflare prefill, cache and reasoning runs, `token_first_s` times the first generated token frame. `first_s` times the first text, reasoning or tool delta on either backend; `visible_s` waits for non-whitespace answer content. The fixed-length decode workload avoids extra token frames, reporting wall throughput and Hyperflare's own first-to-last token interval instead.
+
+### Offline diagnosis and profiling
+
+Run one GPU job at a time, with serving stopped. Use new output paths. `study.sh` and numerical checks require the pinned local exporter and verified snapshots; they do not time a signed server. `profile.sh` requires Nsight Systems, a prebuilt, already trusted managed core, and anonymous loopback access. Keep traces private: they contain system paths and process metadata. Never benchmark throughput under the profiler.
+
+```sh
+scripts/qualify.sh --numerical --numerical-mode trace --receipt work/first-row.json
+scripts/qualify.sh --numerical --numerical-profile swiglu --receipt work/swiglu-numerical.json
+scripts/study.sh --profile solo --tokens 128 --reps 2 --receipt work/solo-depth.json
+scripts/study.sh --profile selector --tokens 128 --reps 2 --receipt work/selector-depth.json
+scripts/study.sh --profile solo --distill work/fit.json --receipt work/training.json --tokens 128 --reps 2
+scripts/study.sh --profile distilled --receipt work/distilled-depth.json --tokens 128 --reps 2
+scripts/profile.sh control work/control-trace
+```
+
+`trace` keeps the strict short gate and writes first-row comparisons for all 52 layers, one- and five-token references, an alternate activation-scaling calculation, prefill and forced position-zero decode. It also runs two one-token Transformers forwards with SM121 b12x projections, varying only the row count of the four centered layer norms. It compares activation bytes and projection outputs on identical inputs and records plan metadata and CUDA-event timings. These paths share GPU kernel implementations with the runtime, not runtime buffers or outputs. Their results are diagnostic, **not** a replacement for the independent reference. `--numerical-profile` also accepts `norm-rope` and `fused` for ordinary short/long checks. The verify-only window kernel and draft changes require speculative runs.
+
+`--distill` uses 64 synthetic training tasks and selects an epoch on 16 disjoint validation tasks. It learns only from reached shortlist decisions and gives visible-answer decisions four times the weight. Validation overlap measures the fit on the original assistant's trajectories, not the acceptance rate when serving. Use `--profile distilled` for fresh eager rounds and the signed matrix for throughput and quality.
+
+`study.sh` follows full 15-proposal rounds until it reaches the token budget. `depth` conditions each position on reaching it. `phase` groups rounds by the recipient at round start; `reached_by_phase` attributes each decision to the committed header immediately before it. `survival` is a cumulative probability from the verifier, not an acceptance count. Use `--profile calibrated` for the temperature trial. Adding `--fit work/adapter.json` to the `solo` study reproduces the fit separately; it never installs the result. The exports use the reviewed, revision-bound `tools/selector.json`. `graphs.json` from `profile.sh` groups replay spans by graph, including startup and warmup; summed kernel durations can overlap.
 
 ## Optional SGLang comparison
 

@@ -169,6 +169,26 @@ class ServiceTests(unittest.TestCase):
         self.assertIn('signed graph settings', result.stderr)
         self.assertEqual(self.start(), pid)
 
+    def test_misfiled_single_user_overlay_cannot_displace_live_server(self):
+        from experimental import core_cache
+        from prepare import marker
+        from profiles import PROFILES
+
+        pid = self.start()
+        core = core_cache('selector', self.state) / 'model.safetensors'
+        core.parent.mkdir(parents=True)
+        report = json.loads(self.core('one', slots=1).read_text())
+        report['model']['prefill_chunk_size'] = 256
+        report['speculation'] = {'fixed_width': 16, 'token_capacity': 16}
+        core.write_text(json.dumps(report))
+        for name in ('solo', 'calibrated', 'control'):
+            with self.subTest(name=name):
+                marker(self.state, PROFILES[name]).write_text(str(core))
+                result = self.launch('start', 'restart', '--profile', name, FLARE_CORE='', PARALLEL='1')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('experimental cache', result.stderr)
+                self.assertEqual(self.start(), pid)
+
     def test_matrix_does_not_replace_a_running_service(self):
         pid = self.start()
         result = self.launch('scripts/benchmark-matrix', '--profiles', 'control', '--output', str(self.tmp / 'bench'),

@@ -8,6 +8,126 @@ Keep the existing uncensored weights, BF16 KV, 2,048-token prefill and `control`
 
 These are fixed-budget throughput tests, not completed answers per second. On the original mixed prompts no tested single-stream setting reached the 50 tok/s mixed or 60 tok/s coding targets. No four-client profile sustained 100 tok/s on that original mix, and no cold 128K run reached the 70 s goal. Identical 8K repeats easily beat the 50% latency-reduction target. **Numerical parity is still open**, so the experiments did not replace the default.
 
+## Matched single-user trials
+
+**Keep `control`.** `tuned-window` was fastest at both lengths, but the gain after prefill was less than 1%. `projection` was close behind. The larger `distilled` assistant update reduced throughput. All three remain opt-in.
+
+Unlike the [one-slot trials](#single-user-kernel-and-assistant-trials), these signed exports kept the original four slots, 2,048-token prefill chunk, 15 drafts, fixed 16-row verification, BF16 KV and autotuning policy. Each built 28 graphs using a private snapshot of the same 198 control tuning records. The export logs showed no new tactic races. The control manifest matched the earlier trial; each profile's manifest matched across both lengths and quality testing.
+
+```sh
+# Prepare the three profiles as in README, then run with serving stopped.
+(
+  export PARALLEL=1 PREPARE=0 HF_HUB_OFFLINE=1 PREFIX_CACHE_MEMORY_GIB=0 PREFIX_CACHE_DISK_GIB=0
+  scripts/benchmark-matrix.sh --clients 1 --reps 3 --modes decode --tokens 128 --seed 9187 \
+    --profiles control,tuned-window,projection,distilled,control
+  scripts/benchmark-matrix.sh --clients 1 --reps 3 --modes decode --tokens 320 --seed 16600 \
+    --profiles control,distilled,projection,tuned-window,control
+  scripts/benchmark-matrix.sh --clients 1 --reps 3 --modes quality --sizes 1024,8192 \
+    --answer-tokens 1024 --seed 9187 --profiles control,tuned-window,projection,distilled
+)
+```
+
+One excluded warmup per launch, then four serial code/prose requests per repetition at `low` effort, temperature 1.0, top-p 0.95 and top-k 64. All 120 timed requests were cold, unclamped and reached the requested budget (26,880 generated tokens). Sampled SM clocks were 2,086–2,093 MHz; peak temperature was 73 °C. Compare profiles **within** each budget: seeds also changed between lengths.
+
+| Budget | Profile | Pooled tok/s | Median (range) | Code / prose | Decode only tok/s | GPU ms/round | Tokens/round |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 128 | control | 41.62 | 40.87 (39.41–45.12) | 49.55 / 35.88 | 44.23 | 90.15 | 3.99 |
+| 128 | tuned-window | 42.67 | 42.07 (40.85–45.33) | 52.19 / 36.09 | 44.46 | 89.93 | 4.00 |
+| 128 | projection | 42.53 | 42.04 (40.78–45.00) | 52.03 / 35.97 | 44.30 | 90.01 | 3.99 |
+| 128 | distilled | 38.85 | 38.20 (35.61–43.54) | 45.24 / 34.04 | 40.32 | 90.83 | 3.66 |
+| 320 | control | 33.60 | 33.85 (30.57–36.93) | 54.03 / 24.38 | 34.23 | 91.26 | 3.12 |
+| 320 | tuned-window | 34.13 | 34.25 (31.51–37.10) | 55.74 / 24.60 | 34.54 | 90.59 | 3.13 |
+| 320 | projection | 34.11 | 34.23 (31.38–37.21) | 55.79 / 24.56 | 34.53 | 90.63 | 3.13 |
+| 320 | distilled | 32.03 | 31.91 (31.01–33.26) | 50.55 / 23.45 | 32.39 | 91.65 | 2.97 |
+
+Pooled rates include prefill and reasoning. The median and range are over three repetitions, six for the two control launches combined. Decode only divides post-prefill tokens by summed server decode time. The two control launches gave 41.71 and 41.53 tok/s at 128, then 33.38 and 33.83 at 320.
+
+**Why the apparent gain is small:** even after warmup, the first timed prefill on each control launch took 0.880–0.905 s versus 0.133–0.148 s on the three new exports. No samples were dropped. Prefill accounted for 80% of `tuned-window`'s saved wall time and 93% of `projection`'s at 128 tokens, and about 44% for both at 320. This is not evidence of a faster verification kernel. Decode-only gains were 0.51% and 0.91% for `tuned-window`, 0.16% and 0.87% for `projection`.
+
+**Quality:** the three-seed matrix completed but returned **exit 1**. `control`, `tuned-window` and `projection` each passed 35/36, missing only the exact JSON `station` value at seed 9188. `distilled` passed 36/36. All retrieval positions, chain sums, named calls and code checks passed; no blank, truncated or errored requests. The repeated calendar, schema and tool prompts reused resident KV on all profiles despite host and disk retention being off.
+
+A separate check used just the same schema task, seeds 9187–9191 and a fresh cache salt per request. All 20 reported zero cached tokens. The control and both kernel profiles scored 5/5 each; `distilled` scored 3/5, missing `station` at 9188 and 9189. These results do not establish that caching caused the misses or that the adapted assistant improved quality.
+
+### Kernel and assistant measurements
+
+- **Compact K512 projections:** `scripts/projections.sh` tested both 16-row layer-zero MLP shapes at input scales 1/32, 1 and 4. All four occupancy choices matched the control's BF16 output bits. In the confirmation run (four warmups, 21 shuffled, L2-flushed samples per tactic), the selected occupancy of one took 728.74 vs 731.23 µs for gate/up and 401.38 vs 408.51 µs for down. These are kernel medians, not generation rates.
+- **Signed graph dispatch:** `scripts/profile.sh` on `control`, `projection` and `tuned-window` captured 23 launches of each most frequent speculative graph, 1,818 kernels per launch. Median spans were 89.06, 88.78 and 88.62 ms respectively. All 104 dense MLP calls used compact K512 on the common `projection` graph (53.00 ms mean sum vs 53.49 ms for control); the two less frequent graphs retained the original kernels. `tuned-window` ran 39 live-window kernels per replay. Node tracing includes warmup and is separate from throughput testing.
+- **DFlash2:** the [distillation commands](README.md#offline-diagnosis-and-profiling) fit 4,096 rank-eight successor-table parameters on 8,179 reached positions from 64 synthetic prompts. Another 16 prompts (2,058 positions) selected epoch 1 of 12. Even this best epoch missed the original answer-weighted overlap, 65.40% vs 65.47%. In fresh eager rounds on the four benchmark prompts twice, tokens/round fell from 3.80 to 3.39. The signed runs also needed more rounds. This was a targeted assistant update, not a retrain of the 30B model.
+
+## Single-user kernel and assistant trials
+
+**Keep `control`.** The two control runs pooled to 42.60 tok/s. The best new export, `window`, delivered 39.71 tok/s. It was only 0.5% above the pooled one-slot baseline (39.49 tok/s), well inside the repetition ranges. No candidate earned a default change.
+
+```sh
+# With serving stopped, prepare the seven separate trials once.
+for p in solo swiglu window norm-rope fused calibrated selector; do
+  scripts/prepare.sh --profile "$p" || break
+done
+profiles=control,solo,swiglu,window,norm-rope,fused,calibrated,selector
+PARALLEL=1 PREPARE=0 HF_HUB_OFFLINE=1 scripts/benchmark-matrix.sh \
+  --profiles "$profiles,solo,control" --clients 1 --modes decode --reps 3 --tokens 128 --seed 9187
+PARALLEL=1 PREPARE=0 HF_HUB_OFFLINE=1 scripts/benchmark-matrix.sh \
+  --profiles "$profiles" --clients 1 --modes quality --reps 1 --sizes 1024,8192 --answer-tokens 1024 --seed 9187
+```
+
+One GB10, one active request, 15 drafts, BF16 KV, no additional prefix retention, `low` effort, temperature 1.0, top-p 0.95 and top-k 64. `control` is the original tuned four-slot export with the runtime limited to one. `solo` is the matched comparison for the new kernels and assistant: one signed slot, a 256-token prefill chunk instead of 2,048, two packed speculative sizes and autotuning off. Differences between these baselines cannot be attributed to slot count alone.
+
+Each timed row covers three repetitions of four serial code/prose requests after an excluded warmup. Pooled speed includes prefill and reasoning. The range and median are across repetitions. The last two columns are per-replay averages from server counters, excluding the first token sampled at prefill.
+
+| Profile | Pooled tok/s | Median (range) | Code | Prose | GPU ms/round | Tokens/round |
+|---|---:|---:|---:|---:|---:|---:|
+| control | 42.81 | 41.79 (41.29–45.61) | 52.73 | 36.04 | 88.87 | 3.96 |
+| solo | 39.42 | 39.99 (36.70–41.92) | 47.00 | 33.94 | 92.56 | 3.79 |
+| swiglu | 39.57 | 40.07 (37.00–41.96) | 47.34 | 33.99 | 92.44 | 3.79 |
+| window | 39.71 | 40.30 (37.12–42.03) | 47.38 | 34.18 | 91.84 | 3.79 |
+| norm-rope | 38.65 | 38.99 (36.44–40.78) | 47.16 | 32.75 | 91.09 | 3.65 |
+| fused | 38.80 | 39.38 (36.18–41.17) | 47.64 | 32.72 | 90.21 | 3.62 |
+| calibrated | 37.47 | 36.92 (36.27–39.35) | 44.68 | 32.26 | 92.74 | 3.60 |
+| selector | 38.19 | 39.54 (35.55–39.79) | 44.09 | 33.69 | 92.90 | 3.68 |
+| solo (repeat) | 39.57 | 39.93 (36.84–42.34) | 47.49 | 33.92 | 92.70 | 3.81 |
+| control (repeat) | 42.39 | 41.85 (40.62–44.93) | 51.95 | 35.80 | 90.37 | 3.99 |
+
+All 120 timed requests reached 128 tokens without cache hits or sampling clamps. Peak sampled GPU temperature was 70 °C. Both baseline manifest hashes matched their repeats, and the eight distinct manifests matched the corresponding quality runs. The signed `fused` graph spent 2.5% less GPU time per round than the first `solo`, but required **421 vs 402 rounds** for the same 1,524 post-prefill tokens. Faster rounds did not mean faster answers.
+
+**Behavior:** seven profiles passed all 12 tasks. `calibrated` passed 11/12: correct JSON fields, count and boolean, wrong exact `station` value. The paired check against the previous matching native receipt flagged this one regression. No blanks, truncations, request errors or retrieval failures in the 96 cases. One seed is not a general accuracy estimate. See [first-position isolation](#first-position-isolation) for the separate numerical failure.
+
+### Draft prediction and rejection depth
+
+```sh
+scripts/study.sh --profile solo --fit work/adapter.json --receipt work/solo-study.json --tokens 128 --reps 2
+for p in calibrated selector; do
+  scripts/study.sh --profile "$p" --receipt "work/$p-study.json" --tokens 128 --reps 2
+done
+```
+
+Eight separate synthetic training prompts gave 1,019 reached proposal positions over 354 rounds. The target supervised a bounded 256-channel update to the assistant successor codebook; a fresh fit reproduced the saved gains and temperature exactly. Training overlap was 66.68% unmodified, 66.74% with the best of nine proposal temperatures (0.85), and 67.40% with the channel update alone. These are fits on the training shortlist, not served results or a full assistant retrain.
+
+The held-out study used the four benchmark prompts twice, uncompiled, and stopped only at a complete round after at least 128 tokens. Mass denotes filtered target probability covered by the 16 nominees; overlap is the sum of `min(p, q)` aligned by token ID. Both are averaged over **reached** positions, including the first rejection but not its speculative suffix. Different sampled paths can give different mixes of reasoning and answers.
+
+| Proposal | Rounds | First rejection at 1 or 2 | All 15 accepted | Target mass | Overlap | Tokens/round |
+|---|---:|---:|---:|---:|---:|---:|
+| solo | 276 | 151 | 8 | 91.28% | 73.56% | 3.80 |
+| calibrated | 257 | 124 | 10 | 92.47% | 75.60% | 4.02 |
+| selector | 269 | 144 | 7 | 91.01% | 74.12% | 3.85 |
+
+For `solo`, 80 rounds rejected the first proposal and 71 rejected the second. Conditional acceptance was 479/588 (81.5%) during reasoning and 251/408 (61.5%) in the answer phase; header decisions are separate. Code emitted 4.93 tokens/round versus 3.07 for prose. The modest gains in the eager study **did not transfer** to the fixed-budget signed benchmark. Calibration in particular saw more reasoning decisions in the eager study (730 vs 588). Neither the study nor the served comparisons establish a general advantage for changing the assistant.
+
+### CUDA graph measurements
+
+```sh
+for p in control solo fused; do scripts/profile.sh "$p" "work/trace-$p"; done
+```
+
+Nsight Systems 2025.3.2, CUDA node tracing, one warmup plus four 32-token serial requests, seed 9187. The most frequent speculative graph for each profile is shown; capture includes startup and warmup. These are **instrumented** timings, not throughput measurements. The proposal region ends with the selector walk; the target region ends at the start of target top-k. Kernel-category durations can overlap and should not be added to these regions.
+
+| Profile | Launches | Kernels/launch | Median span (ms) | Mean proposal / target (ms) | Mean dense GEMM / non-head NVFP4 multi-row / vocabulary (ms) |
+|---|---:|---:|---:|---:|---:|
+| control | 23 | 1,818 | 90.76 | 11.72 / 79.17 | 54.79 / 19.93 / 7.24 |
+| solo | 17 | 1,820 | 92.34 | 12.53 / 80.90 | 56.81 / 20.46 / 8.58 |
+| fused | 31 | 1,309 | 88.87 | 11.86 / 76.78 | 55.75 / 19.70 / 8.21 |
+
+On the control, mean verification-to-commit was 0.14 ms, the tail 1.20 ms and gaps without a kernel 1.68 ms across the entire 92.22 ms mean span. Projections dominate. `fused` removed 28% of the kernel launches relative to `solo`. Each common replay showed **39 live-window, 52 Q/K normalization and 104 post-norm residual kernels**, and the 52 separate activation kernels disappeared. The vocabulary heads used 3,157 blocks each on the tuned control versus 6,314 on the heuristic one-slot graphs.
+
 ## Verification capacity
 
 ```sh
@@ -219,7 +339,42 @@ scripts/qualify.sh --numerical --receipt work/numerical.json
 
 The long gate passed. Chunked prefill versus reference had cosine 0.998880 at position 2,048 and 0.997706 at 4,096. Single-chunk versus two-chunk prefill at 4,096 had cosine 0.999992. All three comparisons agreed on top-1.
 
-The reference uses Transformers eager attention and checkpoint-prescribed NVFP4 projection arithmetic. The candidate uses target-only TP1 uncompiled forwards with BF16 KV. Neither DFlash2 nor a compiled experimental core was involved. The [upstream recipe](https://github.com/local-inference-lab/hyperflare-recipes/pull/571) also reports open numerical parity. The probe does not identify the responsible operation, and correct answers on a behavioral suite cannot substitute for numerical parity.
+The reference uses Transformers eager attention and checkpoint-prescribed NVFP4 projection arithmetic. The candidate uses target-only TP1 uncompiled forwards with BF16 KV. Neither DFlash2 nor a compiled experimental core was involved. The [upstream recipe](https://github.com/local-inference-lab/hyperflare-recipes/pull/571) also reports open numerical parity. Correct answers on a behavioral suite cannot substitute for numerical parity.
+
+### First-position isolation
+
+```sh
+scripts/qualify.sh --numerical --numerical-mode trace --receipt work/trace-rows.json
+scripts/qualify.sh --numerical --numerical-mode long --receipt work/control-long.json
+for p in swiglu norm-rope fused; do
+  scripts/qualify.sh --numerical --numerical-profile "$p" --receipt "work/$p-numerical.json"
+done
+```
+
+**Only input position 1 failed** in each set of strict checks. The original gate remains finite logits, cosine ≥0.99 **and** matching top-1. The table compares target-only uncompiled paths, not the compiled speculative graphs. The window kernel only runs during speculative verification, so it cannot be qualified by this probe.
+
+| Target | Position 1 top-1 / reference | Cosine | Minimum cosine, positions 2–5 | Minimum long cosine |
+|---|---:|---:|---:|---:|
+| control and swiglu | 2084 / 2182 | 0.980453 | 0.993689 | 0.997706 |
+| norm-rope and fused | 198 / 2182 | 0.975779 | 0.991570 | 0.998210 |
+
+The trace compared 1,147 first-row vectors per path pair: embeddings, 22 stages in each of 52 layers and the final normalization. All were finite. In **all six paths**, attention received the projected V and returned its exact grouped-head expansion at every layer (624 checks). The one- and five-token Hyperflare prefills, both padded to 128 rows, matched at all taps and on the first logits. The five-token forward normally samples its last row; for this comparison the actual first hidden row was passed through its prepared norm and head.
+
+- Against the five-token reference, embeddings and the initial norms matched. The first different tap was layer 0 Q (one element, absolute error 0.0000305). Q cannot change single-key attention here. Five gate-projection values also differed, and the gated output then differed. The first component below 0.99 was the layer 23 MLP up projection (zero-based). The component threshold is a diagnostic landmark only.
+- Even within the pinned reference, changing the row count from five to one changed the first logits (cosine 0.977942, same top-1). The first differing tap was one layer 0 attention output-projection value. The forced one-token Hyperflare decode chose 2182, but its cosine against the one-token reference was only 0.983204; it is not a passing workaround.
+- On identical one-token activations, the two reference NVFP4 scaling calculations differed in 50 of 156 MLP projections. The alternate `flashinfer` reference changed top-1 to 1890 and reached only 0.985834 against Hyperflare prefill. This tests arithmetic, not bitwise equivalence to hardware. The first attention-projection differences precede those MLP scales.
+
+The evidence shows shape and arithmetic sensitivity, not a single proven fault in activation scaling or KV reads. Replacing the reference, special-casing token one or weakening the gate would hide rather than resolve the disagreement.
+
+### SM121 projection replay
+
+The `trace` command above now adds two one-token Transformers forwards. They read the checkpoint afresh and use the same b12x projection kernels as the uncompiled target, **not** its tensors, KV cache or outputs. Plan metadata matched all 209 launches: four grouped projections per layer over 128 rows and one single-row vocabulary head. Summing per-instance CUDA-event medians (one warmup, three samples) gave 88.31 ms, including 60.59 ms in the MLPs. This excludes setup and non-projection work; it is not token latency.
+
+On identical inputs, 258 of 417 BF16 projection outputs differed from the pinned arithmetic, though all cosines exceeded 0.99979. Across 104 packed MLP inputs, the largest absolute dequantization difference was 1.5625 against the pinned `micro` calculation and 0.00000382 against `flashinfer` math. Agreement at a single operation does not guarantee agreement after 52 layers.
+
+With native projections and **one-row** centered RMSNorms, the diagnostic chose token 198 versus prefill's 2084 (cosine 0.981356). The first difference was one layer-0 post-MLP normalization value (0.0078125); the first different layer output was at layer 10. Running only the four centered norms per layer on **128 rows** instead reproduced every one of 1,147 first-row vectors and all final logits exactly (maximum absolute error zero). This isolates a reduction-shape effect **with native projections held fixed** on this input.
+
+The diagnostic shares kernel implementations, so it cannot certify numerical correctness independently. The unchanged strict comparison still failed only at position 1: 2084 vs 2182, cosine 0.980453. Neither the reference nor the serving default was replaced.
 
 ## Applicability of upstream changes
 

@@ -60,9 +60,8 @@ def export_command(ignition, state, profile=CONTROL, *, dry_run=False):
     if profile.experiment:
         if os.getenv('IGNITION_BIN'):
             raise ValueError('experimental profiles require the managed exporter; unset IGNITION_BIN')
-        import experimental
-        return experimental.command(profile.experiment, ignition, args, state, dry_run=dry_run,
-                                    offline=os.environ['HF_HUB_OFFLINE'] == '1')
+        return profile.exporter().command(profile.experiment, ignition, args, state, dry_run=dry_run,
+                                          offline=os.environ['HF_HUB_OFFLINE'] == '1')
     return [str(ignition), *args]
 
 
@@ -72,8 +71,7 @@ def publish(state, entries, profile=CONTROL):
     core = (Path(entries[0]) / 'model.safetensors').resolve(strict=True)
     root = state / 'cores'
     if profile.experiment:
-        import experimental
-        root = experimental.core_cache(profile.experiment, state)
+        root = profile.exporter().core_cache(profile.experiment, state)
     if not core.is_relative_to(root.resolve()) or not core.is_file() or not core.stat().st_size:
         raise RuntimeError(f'invalid exported core: {core}')
     _write(marker(state, profile), str(core) + '\n')

@@ -6,6 +6,8 @@ import os
 
 import bootstrap
 from checkpoint import ASSISTANT, MODEL_ID
+from single_user import VARIANTS
+from tuned import INPUTS as TUNED
 
 
 MAX_ACTIVE = 4
@@ -22,9 +24,16 @@ class Profile:
     adaptive: bool = False
     experiment: str = ''
 
+    @property
+    def slots(self):
+        return 1 if self.experiment in VARIANTS else MAX_ACTIVE
+
     def flags(self):
-        args = ['--gpus', '0', '--compile-workers', '2', '--max-concurrency', str(MAX_ACTIVE),
+        args = ['--gpus', '0', '--compile-workers', '2', '--max-concurrency', str(self.slots),
                 '--prefill-chunk-size', str(self.chunk)]
+        if self.slots == 1:
+            # Freeze the heuristic policy across A/Bs instead of racing independent GEMM tactics.
+            args.extend(['--speculative-graph-budget', '2', '--autotune-effort', 'off'])
         if not self.drafts:
             return [*args, '--no-mtp']
         args.extend(['--mtp-draft-tokens', str(self.drafts), '--no-mtp-adaptive-verification'])
@@ -32,14 +41,20 @@ class Profile:
             args.extend(['--speculative-token-capacity', str(self.rows)])
         return args
 
+    def exporter(self):
+        if self.experiment in TUNED:
+            import tuned
+            return tuned
+        import experimental
+        return experimental
+
     def fingerprint(self):
         values = dict(args=self.flags(), model=MODEL_ID, assistant=ASSISTANT.revision,
                       hyperflare=bootstrap.HYPERFLARE, recipes=bootstrap.RECIPES,
                       inputs=bootstrap.INPUTS, ignition=os.getenv('IGNITION_BIN') or 'managed')
         if self.experiment:
-            import experimental
             values['experiment'] = self.experiment
-            values['implementation'] = experimental.identity(self.experiment)
+            values['implementation'] = self.exporter().identity(self.experiment)
         payload = json.dumps(values, sort_keys=True, separators=(',', ':')).encode()
         return hashlib.sha256(payload).hexdigest()
 
@@ -59,4 +74,6 @@ PROFILES = {
     'pdl': Profile(experiment='pdl'),
     'splitk': Profile(experiment='splitk'),
     'fp8': Profile(experiment='fp8'),
+    **{name: Profile(experiment=name) for name in TUNED},
+    **{name: Profile(chunk=256, experiment=name) for name in VARIANTS},
 }

@@ -16,6 +16,12 @@ import sys
 import tempfile
 
 
+# Executed under -I: import project modules only from this checkout.
+if __name__ == '__main__':
+    sys.path.append(str(Path(__file__).resolve().parent))
+import single_user
+
+
 _SCRIPT = Path(__file__).resolve()
 _FLASHINFER = '03328b4a663864ef233962fa633f28043ef5acdd'
 _SPLITK = '5990830efd47842b6bed3b24d2eed4a399116198'
@@ -27,6 +33,7 @@ _LOCKED_DEPS = {'ignition': '0.1.0', 'hyperflare-recipes': '0.1.0', 'torch': '2.
                 'nvidia-cutlass-dsl-libs-cu13': '4.8.1', 'cuda-python': '13.3.1',
                 'cuda-tile': '1.6.0', 'apache-tvm-ffi': '0.1.16'}
 _CHANGES = {
+    **{kind: {'variants': list(changes)} for kind, changes in single_user.VARIANTS.items()},
     'pdl': {'recipes_pr_572': 'b933b1dc03d21f48393e38d7e83731730d9c3c67', 'triton.enable_pdl': True},
     'fp8': {'PreparationConfig.kv_cache_dtype': 'fp8'},
     'splitk': {'recipes_pr_491': '6f7981ca8a9a7af4ea8f6a724cdbb4775ec29073',
@@ -46,10 +53,13 @@ def identity(kind):
 
     if kind not in _CHANGES:
         raise ValueError(f'unknown experimental export: {kind!r}')
+    details = _CHANGES[kind]
+    if kind in single_user.VARIANTS:
+        details = dict(details, overlay_inputs=single_user.identity(kind))
     return dict(kind=kind, hyperflare_version=bootstrap.VERSION, hyperflare_revision=bootstrap.HYPERFLARE,
                 recipes_revision=bootstrap.RECIPES, flashinfer_revision=_FLASHINFER,
                 dependencies=dict(_LOCKED_DEPS), locked_inputs=dict(bootstrap.INPUTS),
-                wrapper_sha256=_digest(_SCRIPT), **_CHANGES[kind])
+                wrapper_sha256=_digest(_SCRIPT), **details)
 
 
 def _tag(kind):
@@ -405,6 +415,11 @@ def _export(kind, state, args):
             # the same ordered paths to TorchInductor's subprocess workers.
             sys.path[:0] = [str(stage), str(candidate)]
             roots.extend((('b12x', candidate / 'b12x'), ('splitk_recipe_overlay', overlay)))
+        elif kind in single_user.VARIANTS:
+            overlay = stage / 'hyperflare_recipes'
+            single_user.build(kind, recipe_root, overlay)
+            sys.path.insert(0, str(stage))
+            roots.append(('glimmer_overlay', overlay))
 
         from ignition.cli import main as ignition_main, serve
         from ignition.cli.config import Configuration
@@ -447,8 +462,6 @@ def _main():
     args = parser.parse_args()
     try:
         if args.action == '_export':
-            # -I disables ambient path injection; sibling imports are from this checkout only.
-            sys.path.append(str(_SCRIPT.parent))
             return _export(args.kind, args.state, args.args)
         if not args.state.is_absolute():
             raise ValueError('experimental state path must be absolute')

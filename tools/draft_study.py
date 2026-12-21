@@ -1,0 +1,315 @@
+"""Offline DFlash2 acceptance diagnostics and selector distillation on one GB10."""
+import argparse
+from collections import Counter, defaultdict
+from dataclasses import replace
+import os
+from pathlib import Path
+from unittest.mock import patch
+
+import benchmark
+import bootstrap
+from checkpoint import ASSISTANT, MODEL_ID, TARGET, verified_view
+import distillation
+from gpu_diagnostic import gpu_config
+from profiles import PROFILES
+from receipts import write_receipt
+import service
+
+
+# Separate synthetic training prompts. Never train on benchmark or quality examples.
+TRAIN = (
+    'Write a Python function to merge overlapping numeric ranges. Include a worked example and tests.',
+    'Describe a naturalist unpacking an old field notebook after a storm in a pine forest. Use dialogue.',
+    'Write a JavaScript function to count the frequency of words in lines of text. Explain Unicode handling.',
+    'Explain how to make a small urban garden attractive to bees through all four seasons.',
+    'Implement a C function to reverse a singly linked list. Show allocation and cleanup in a runnable example.',
+    'Draft a science column explaining why the stars seem to move through the sky during the night.',
+    'Write a SQL query for a rolling seven-day sales average, with an explanation of missing days.',
+    'Describe an evening rehearsal in a small theatre during a power outage, from the pianist’s perspective.',
+)
+WIDTH = 16
+DEPTH = WIDTH - 1
+PREFILL = 256
+ROUND = 'speculative1x16-tokens16'
+TEMPERATURES = (0.75, 0.85, 0.9, 0.95, 1.0, 1.05, 1.1, 1.15, 1.25)
+
+
+def summarize(rounds):
+    """Only a round that survived j-1 proposals can reject proposal j."""
+    histogram = Counter(r['accepted'] for r in rounds)
+    if not rounds or not all(type(n) is int and 0 <= n <= DEPTH for n in histogram):
+        raise ValueError('expected nonempty full-width rounds with valid prefix lengths')
+    counts = [histogram[i] for i in range(WIDTH)]
+    accepted = sum(i * count for i, count in enumerate(counts))
+    depth = []
+    for j in range(DEPTH):
+        eligible = [r for r in rounds if r['accepted'] >= j]
+        n = len(eligible)
+        depth.append(dict(position=j + 1, reached=n, first_rejections=counts[j],
+                          conditional_acceptance=(n - counts[j]) / n if n else None,
+                          **{key: sum(r[key][j] for r in eligible) / n if n else None
+                             for key in ('shortlist_mass', 'overlap', 'survival')}))
+    return dict(rounds=len(rounds), accepted=accepted, offered=DEPTH * len(rounds),
+                mean_emitted=1 + accepted / len(rounds), accepted_prefix_histogram=counts,
+                all_accepted=counts[-1], depth=depth)
+
+
+def align_mass(ids, reference_ids, reference_probs):
+    # A real token 0 can coexist with zero-probability padding at ID 0.
+    matches = ids.unsqueeze(-1) == reference_ids.unsqueeze(-2)
+    return (matches * reference_probs.unsqueeze(-2)).sum(dim=-1)
+
+
+def fit(samples):
+    """Distill a diagonal update to the assistant's successor codebook, not the target."""
+    import torch
+    unary, terms, labels = (torch.cat(values) for values in zip(*samples, strict=True))
+    if not torch.isfinite(terms).all() or not torch.isfinite(unary).all() or not labels.sum() > 0:
+        raise ValueError('invalid distillation examples')
+    gains = torch.ones(terms.shape[-1], device=terms.device, requires_grad=True)
+    optimizer = torch.optim.Adam([gains], lr=.01)
+    # No supervision for target mass outside the shortlist. Penalize movement from the base assistant.
+    for _ in range(50):
+        optimizer.zero_grad(set_to_none=True)
+        logits = unary + terms @ gains
+        loss = -(labels * logits.log_softmax(-1)).sum() / labels.sum() + .5 * (gains - 1).square().mean()
+        loss.backward()
+        optimizer.step()
+        with torch.no_grad():
+            gains.clamp_(.75, 1.25)
+    base = unary + terms.sum(-1).bfloat16().float()
+    adjusted = unary + (terms @ gains.detach()).bfloat16().float()
+
+    def score(logits, temperature):
+        return torch.minimum(labels, distillation.filtered(logits, temperature)).sum(-1).mean().item()
+
+    sweep = {t: score(base, t) for t in TEMPERATURES}
+    best = max(sweep, key=sweep.get)
+    if not torch.isfinite(gains).all() or gains.numel() != 256:
+        raise ValueError('invalid assistant selector gains')
+    return dict(target=TARGET.revision, assistant=ASSISTANT.revision, training_positions=len(labels),
+                temperature=best, successor_gain=[round(x, 6) for x in gains.tolist()]), {
+                    'training_overlap_by_temperature': sweep, 'fitted_overlap_at_temperature_one': score(adjusted, 1.)}
+
+
+def phase_at_positions(tokenizer, ids):
+    """Classify proposals from the already committed recipient header, never from a rejected suffix."""
+    phase, header, result = 'header', 'assistant', []
+    for token in ids:
+        if token == 200022:
+            phase, header = 'header', ''
+        elif token == 200023:
+            phase = {'assistant to=self': 'reasoning', 'assistant to=user': 'answer'}.get(header.strip(), 'other')
+        elif token in (200007, 200008, 200001):
+            phase, header = 'header', ''
+        elif phase == 'header':
+            header += tokenizer.decode([token], skip_special_tokens=False)
+        result.append(phase)
+    return result
+
+
+def proposal_phases(rounds):
+    """Count each reachable decision in the phase *before* its proposed token."""
+    counts = defaultdict(Counter)
+    for row in rounds:
+        for index, phase in enumerate(row['proposal_phases']):
+            counts[phase]['reached'] += 1
+            counts[phase]['accepted'] += int(index < row['accepted'])
+    return {name: dict(stats, acceptance=stats['accepted'] / stats['reached']) for name, stats in counts.items()}
+
+
+def encode(snapshot, tokenizer, messages):
+    from transformers.utils.chat_template_utils import render_jinja_template
+    rendered, _ = render_jinja_template([messages], chat_template=(snapshot / 'chat_template.jinja').read_text(),
+                                        bos_token='<|begin_of_text|>', reasoning_effort='low', add_generation_prompt=True)
+    return tokenizer.encode(rendered[0], add_special_tokens=False).ids
+
+
+def admit(model, forwards, tokens, generation, seed, budget):
+    import torch
+    from ignition.components.sampling import RequestAdmission
+    from hyperflare_recipes.recipes.muse_glimmer.config import PAGE_TOKENS
+    prefill = forwards[f'prefill{PREFILL}']
+    pool, requests, buffers = prefill.decoder.pool, prefill.batch.requests, model.buffers
+    pages = (len(tokens) + budget + WIDTH - 1 + PAGE_TOKENS - 1) // PAGE_TOKENS
+    if not 0 < len(tokens) <= PREFILL or pages > model.memory_report['pages']:
+        raise ValueError('input does not fit the backed study pages')
+    pool.clear_for_preparation()
+    requests.generation.zero_()
+    requests.status.zero_()
+    requests.error_code.zero_()
+    requests.pending_token.fill_(-1)
+    requests.admit(0, RequestAdmission(generation=generation, seed=seed, top_k=64, max_new_tokens=budget + WIDTH), tokens)
+    for key in ('row_generations', 'request_state_rows', 'query_lengths', 'token_ids', 'frame_index',
+                'logprob_requested', 'logprob_token_id_counts'):
+        buffers[key].zero_()
+    buffers['row_slot_ids'].fill_(-1)
+    buffers['row_slot_ids'][0] = 0
+    buffers['row_generations'][0] = generation
+    buffers['request_state_rows'][0, 0] = 1
+    buffers['live_rows'].fill_(1)
+    buffers['sample_enabled'].fill_(1)
+    buffers['page_tables'].fill_(-1)
+    buffers['page_tables'][0, :pages].copy_(torch.arange(pages, device='cuda', dtype=torch.int32))
+    buffers['token_ids'][:len(tokens)].copy_(torch.tensor(tokens, device='cuda'))
+    buffers['query_lengths'][0] = len(tokens)
+    buffers['submission_sequence'].fill_(generation * 1024)
+    return requests
+
+
+def observe(model, tokens, seed, generation, budget, samples, domain, tokenizer):
+    import torch
+    from hyperflare_recipes.components import parallel_draft
+    from ignition.components.sampling import RUNNING
+    forwards = next(x for x in model.resources if isinstance(x, dict) and ROUND in x)
+    spec = forwards[ROUND]
+    requests = admit(model, forwards, tokens, generation, seed, budget)
+    forwards[f'prefill{PREFILL}']()
+    if int(requests.generated_tokens[0]) != 1 or int(requests.consumed_tokens[0]) != len(tokens):
+        raise RuntimeError('prefill did not consume the complete prompt and sample a token')
+    ids = [int(requests.pending_token[0])]
+    model.buffers['query_lengths'][0] = WIDTH
+    verifier = spec.operations[2]
+    original_walk, original_verify = parallel_draft.fused_selector_draft_walk, verifier.run
+    captured = {}
+
+    def walk(weights, features, unary, shortlist, previous, *args, **kwargs):
+        captured['walk'] = weights, features[0], unary[0], shortlist[0], previous.clone()
+        return original_walk(weights, features, unary, shortlist, previous, *args, **kwargs)
+
+    def verify(qids, q, drafts, pids, p, **kwargs):
+        captured['support'] = qids[0], q[0], drafts[0], pids[0, :-1], p[0, :-1]
+        return original_verify(qids, q, drafts, pids, p, **kwargs)
+
+    rows = []
+    low_rank = isinstance(samples, distillation.Examples)
+    with patch.object(parallel_draft, 'fused_selector_draft_walk', walk), patch.object(verifier, 'run', verify):
+        while len(ids) < budget:
+            model.buffers['submission_sequence'].add_(1)
+            result = spec.observe()
+            accepted = int(result['acceptance.accepted_drafts'][0])
+            emitted = int(result['commit.emitted_count'][0])
+            if (not result['acceptance.valid'][0] or int(result['acceptance.offered_drafts'][0]) != DEPTH
+                    or emitted != accepted + 1 or int(requests.status[0]) != RUNNING
+                    or int(requests.consumed_tokens[0]) != len(tokens) + len(ids) + emitted - 1):
+                raise RuntimeError('invalid or truncated speculative round')
+            weights, features, unary, shortlist, previous = captured.pop('walk')
+            qids, q, drafts, pids, p = captured.pop('support')
+            target = align_mass(shortlist, pids, p)
+            overlap = torch.minimum(q, align_mass(qids, pids, p)).sum(-1)
+            if samples is not None:
+                # Include the first rejection, never train on hypothetical continuations after it.
+                n = min(DEPTH, emitted)
+                pred = torch.cat((previous.flatten(), drafts[:-1]))[:n]
+                coded = weights['predecessor'][pred] * features[:n]
+                if low_rank:
+                    samples.record(weights['successor'], coded, unary[:n], shortlist[:n], target[:n],
+                                   align_mass(shortlist[:n], qids[:n], q[:n]))
+                else:
+                    terms = weights['successor'][shortlist[:n]].float() * coded.float().unsqueeze(1)
+                    samples.append((unary[:n].float().clone(), terms, target[:n].clone()))
+            rows.append(dict(domain=domain, context=len(tokens) + len(ids) - 1, offset=len(ids) - 1,
+                             accepted=accepted, overlap=overlap.tolist(), shortlist_mass=target.sum(-1).tolist(),
+                             survival=result['acceptance.survival'][0, :DEPTH].tolist()))
+            ids.extend(result['commit.emitted_ids'][0, :emitted].tolist())
+    phases = phase_at_positions(tokenizer, ids)
+    for row in rows:
+        offset = row.pop('offset')
+        row['proposal_phases'] = phases[offset:offset + min(DEPTH, row['accepted'] + 1)]
+        row['phase'] = phases[offset]
+    if low_rank:
+        samples.finish_prompt([phase == 'answer' for row in rows for phase in row['proposal_phases']])
+    return rows
+
+
+def collect(snapshot, assistant, config, args):
+    import torch
+    from tokenizers import Tokenizer
+    from hyperflare_recipes.recipes.muse_glimmer.bootstrap import prepare, PreparationConfig, RECIPE
+    tokenizer = Tokenizer.from_file(str(snapshot / 'tokenizer.json'))
+    spec = replace(RECIPE.parameters.speculation, adaptive=False, graph_budget=2)
+    params = replace(RECIPE.parameters, speculation=spec, max_concurrency=1, prefill_chunk=PREFILL,
+                     autotune_effort='off', compiled_forwards=False, compile_workers=2)
+    options = PreparationConfig(parameters=params, context=65536, snapshot_budget_bytes=512 << 20,
+                                kernel_cache=config.directory('kernel_cache'), headroom_bytes=10 << 30,
+                                draft_snapshot=assistant, kv_cache_dtype='bf16')
+    samples = [] if args.fit else None
+    corpus = (*distillation.TRAIN, *distillation.VALIDATION) if args.distill else ()
+    # A prompt can overshoot the requested budget by at most one full round minus one token.
+    examples = distillation.Examples(len(corpus) * (args.tokens + DEPTH)) if corpus else None
+    train, validation, evaluation = [], [], []
+    workload = benchmark.options(['--clients', '1', '--tokens', str(args.tokens), '--seed', '9187',
+                                  '--receipt', str(args.receipt)])
+    with torch.no_grad(), prepare(snapshot, options) as model:
+        if samples is not None:
+            for i, prompt in enumerate(TRAIN):
+                tokens = encode(snapshot, tokenizer, benchmark.user(prompt))
+                train.extend(observe(model, tokens, 5333 + i, i + 1, args.tokens, samples, 'fit', tokenizer))
+                print(f'Fit prompt {i + 1}: {len(train)} rounds collected', flush=True)
+        for i, (domain, prompt) in enumerate(corpus):
+            partition = train if i < len(distillation.TRAIN) else validation
+            tokens = encode(snapshot, tokenizer, benchmark.user(prompt))
+            partition.extend(observe(model, tokens, distillation.SEED + i, i + 1,
+                                     args.tokens, examples, domain, tokenizer))
+            print(f'Distillation prompt {i + 1}/{len(corpus)}: {examples.size} reached decisions collected', flush=True)
+        for rep in range(args.reps):
+            for i, (domain, messages, settings) in enumerate(benchmark.decode_jobs(workload, rep, 4)):
+                tokens = encode(snapshot, tokenizer, messages)
+                evaluation.extend(observe(model, tokens, settings['seed'], 100 + rep * 4 + i,
+                                          args.tokens, None, domain, tokenizer))
+                print(f'Evaluation {rep + 1}.{i + 1}: {len(evaluation)} rounds collected', flush=True)
+    report = dict(target=TARGET.revision, assistant=ASSISTANT.revision, recipes=bootstrap.RECIPES,
+                  profile=args.profile, export_fingerprint=PROFILES[args.profile].fingerprint(),
+                  execution='eager_bf16_kv_tp1', minimum_tokens=args.tokens, repetitions=args.reps,
+                  policy=dict(temperature=1., top_p=.95, top_k=64, effort='low'),
+                  evaluation=summarize(evaluation), reached_by_phase=proposal_phases(evaluation))
+    for row in evaluation:
+        row['context_bin'] = str(row['context'] // 64 * 64)
+    for field in ('domain', 'phase', 'context_bin'):
+        report[field] = {v: summarize([r for r in evaluation if r[field] == v]) for v in {r[field] for r in evaluation}}
+    if samples:
+        adapter, metrics = fit(samples)
+        report['training'] = dict(prompts=len(TRAIN), **metrics, **summarize(train))
+        write_receipt(args.fit, adapter)
+    if examples is not None:
+        adapter, metrics = distillation.fit(examples, len(distillation.TRAIN))
+        for name, rows in (('training', train), ('validation', validation)):
+            metrics[name]['committed_policy'] = summarize(rows)
+            metrics[name]['reached_by_phase'] = proposal_phases(rows)
+        report['distillation'] = metrics
+        write_receipt(args.distill, adapter)
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--receipt', required=True, type=Path)
+    parser.add_argument('--profile', choices=('solo', 'selector', 'calibrated', 'distilled'), default='solo',
+                        help='evaluate one proposal distribution with the unchanged target')
+    training = parser.add_mutually_exclusive_group()
+    training.add_argument('--fit', type=Path, help='train the legacy diagonal selector JSON file')
+    training.add_argument('--distill', type=Path, help='train a low-rank selector with prompt-level validation')
+    parser.add_argument('--tokens', type=int, default=128, help='stop after reaching this many tokens in full rounds')
+    parser.add_argument('--reps', type=int, default=1)
+    args = parser.parse_args()
+    if (args.fit or args.distill) and args.profile != 'solo':
+        parser.error('training requires the original solo proposal distribution')
+    if not 16 <= args.tokens <= 224 or not 1 <= args.reps <= 10:
+        parser.error('tokens must be 16..224 and reps 1..10')
+    if os.environ.get('HF_HUB_OFFLINE') != '1' or os.environ.get('TRANSFORMERS_OFFLINE') != '1':
+        parser.error('run scripts/study.sh for managed offline execution')
+    state = Path(os.environ['STATE_DIR'])
+    with service.locked_state(state), service.owned_process(state / 'service.json') as active:
+        if active:
+            parser.error('stop the managed service first')
+        snapshot, assistant = state / MODEL_ID, ASSISTANT.directory(state / 'verified-hub')
+        for repo, dest in ((TARGET, snapshot), (ASSISTANT, assistant)):
+            verified_view(repo, Path(os.environ['HF_CACHE']) / 'hub', dest, bootstrap.TOOLS / 'exporter/venv/bin/ignition')
+        with gpu_config(state, args.profile) as config:
+            report = collect(snapshot, assistant, config, args)
+        write_receipt(args.receipt, report)
+        print(f"{report['evaluation']['rounds']} evaluation rounds, {report['evaluation']['mean_emitted']:.3f} tokens/round")
+
+
+if __name__ == '__main__':
+    main()

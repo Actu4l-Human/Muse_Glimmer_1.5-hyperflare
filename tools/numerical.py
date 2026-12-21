@@ -13,16 +13,18 @@ import sys
 
 import bootstrap
 from checkpoint import MODEL_ID, TARGET, verified_view
-from prepare import configure
+from gpu_diagnostic import gpu_config
 from receipts import write_receipt
 
 
 MIN_COSINE = 0.99
 NUMERICAL_MODES = ('short', 'long', 'both', 'trace')
+# The window-only and draft experiments don't run on target-only forwards.
+TARGET_PROFILES = ('control', 'swiglu', 'norm-rope', 'fused')
 EXECUTION_MODE = 'target_only_tp1_bf16_kv_uncompiled_forwards'
 
 
-def launch(mode, receipt):
+def launch(mode, receipt, profile='control'):
     exporter = bootstrap.TOOLS / 'exporter'
     python = exporter / 'venv/bin/python'
     if (not python.is_file() or not os.access(python, os.X_OK)
@@ -37,7 +39,7 @@ def launch(mode, receipt):
                HF_HOME=str(state / 'hf'), HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1',
                HF_HUB_DISABLE_IMPLICIT_TOKEN='1', HF_HUB_DISABLE_TELEMETRY='1', LC_ALL='C.UTF-8',
                HF_CACHE=os.environ['HF_CACHE'], STATE_DIR=str(state))
-    command = [python, '-EBs', Path(__file__).resolve(), mode]
+    command = [python, '-EBs', Path(__file__).resolve(), mode, '--profile', profile]
     if receipt:
         command.extend(('--receipt', receipt))
     try:
@@ -349,16 +351,20 @@ def run_mode(snapshot, config, tokenizer, mode):
             from triton.errors import TritonError
 
             torch.cuda.empty_cache()
-            tape = FirstRow()
+            tape, padded_tape = FirstRow(), FirstRow()
             try:
-                logits, diagnostics = first_token(snapshot, tokens[0], torch.device('cuda'), tape, plans, MIN_COSINE)
+                logits, padded_logits, diagnostics = first_token(
+                    snapshot, tokens[0], torch.device('cuda'), tape, padded_tape, plans, MIN_COSINE)
                 tape.checked_rows(trace.layer_types)
+                padded_tape.checked_rows(trace.layer_types)
             except (ImportError, OSError, RuntimeError, ValueError, FlareError, TritonError) as error:
                 trace.hardware['error'] = type(error).__name__
                 print(f'hardware-reference diagnostic: {error}', file=sys.stderr)
             else:
                 trace.tapes[trace.REFERENCE_HARDWARE] = tape
                 trace.logits[trace.REFERENCE_HARDWARE] = logits
+                trace.tapes[trace.REFERENCE_PADDED_NORMS] = padded_tape
+                trace.logits[trace.REFERENCE_PADDED_NORMS] = padded_logits
                 trace.hardware.update(diagnostics)
     step_path = 'chunked_prefill' if long else 'incremental_decode'
     final = len(tokens)
@@ -380,13 +386,17 @@ def run_mode(snapshot, config, tokenizer, mode):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('mode', choices=NUMERICAL_MODES)
+    p.add_argument('--profile', choices=TARGET_PROFILES, default='control')
     p.add_argument('--receipt', type=Path)
     args = p.parse_args(argv)
+    if args.mode == 'trace' and args.profile != 'control':
+        p.error('trace requires the original control layer boundaries')
     if (Path(sys.prefix).resolve() != (bootstrap.TOOLS / 'exporter/venv').resolve()
             or os.getenv('HF_HUB_OFFLINE') != '1' or os.getenv('TRANSFORMERS_OFFLINE') != '1'):
         p.error('run scripts/qualify.sh --numerical to use the pinned offline exporter')
     state = Path(os.environ['STATE_DIR'])
     report = {'suite': 'glimmer-numerical-v1', 'requested_mode': args.mode, 'checkpoint': TARGET.repo,
+              'target_profile': args.profile,
               'checkpoint_revision': TARGET.revision, 'recipes_revision': bootstrap.RECIPES,
               'reference': 'transformers_eager_checkpoint_nvfp4', 'checkpoint_verified': False,
               'criteria': {'minimum_logit_cosine': MIN_COSINE, 'top1_agreement': 'all_observed_positions',
@@ -406,30 +416,22 @@ def main(argv=None):
         verified_view(TARGET, Path(os.environ['HF_CACHE']) / 'hub', snapshot, ignition)
         report['checkpoint_verified'] = True
         stage = 'exporter_gpu_initialization'
-        configure(state)
-        from ignition.cli.config import Configuration
-        from ignition.cli import environment
-        from ignition.planning import discover_gpus
+        with gpu_config(state, args.profile) as config:
+            import torch
+            from tokenizers import Tokenizer
 
-        config = Configuration.load(state / 'glimmer.toml')
-        gpu = next((gpu for gpu in discover_gpus() if gpu.index == 0 and gpu.capability == (12, 1)), None)
-        if gpu is None:
-            raise RuntimeError('GPU 0 must be the project SM121 device')
-        environment.apply(config, (gpu,))
-        import torch
-        from tokenizers import Tokenizer
-
-        report['cuda_compute_capability'] = list(torch.cuda.get_device_capability(0))
-        tokenizer = Tokenizer.from_file(str(snapshot / 'tokenizer.json'))
-        for mode in ('short', 'long') if args.mode == 'both' else (args.mode,):
-            stage = mode
-            print(f'Running {mode} numerical qualification on GPU 0 ({EXECUTION_MODE})', file=sys.stderr, flush=True)
-            try:
-                report['runs'].append(run_mode(snapshot, config, tokenizer, mode))
-            except handled as error:
-                report['runs'].append({'mode': mode, 'passed': False, 'error': type(error).__name__})
-                print(f'numerical qualification ({stage}): {error}', file=sys.stderr)
-            torch.cuda.empty_cache()
+            report['cuda_compute_capability'] = list(torch.cuda.get_device_capability(0))
+            tokenizer = Tokenizer.from_file(str(snapshot / 'tokenizer.json'))
+            for mode in ('short', 'long') if args.mode == 'both' else (args.mode,):
+                stage = mode
+                print(f'Running {mode} numerical qualification on GPU 0 ({args.profile}, {EXECUTION_MODE})',
+                      file=sys.stderr, flush=True)
+                try:
+                    report['runs'].append(run_mode(snapshot, config, tokenizer, mode))
+                except handled as error:
+                    report['runs'].append({'mode': mode, 'passed': False, 'error': type(error).__name__})
+                    print(f'numerical qualification ({stage}): {error}', file=sys.stderr)
+                torch.cuda.empty_cache()
         report['passed'] = all(run['passed'] for run in report['runs'])
     except handled as error:
         report['error'] = {'stage': stage, 'type': type(error).__name__}

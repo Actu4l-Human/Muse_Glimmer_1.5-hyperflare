@@ -12,7 +12,7 @@ import sys
 
 from checkpoint import TARGET
 from client import Client, ClientError, EFFORTS, safe_row
-from numerical import NUMERICAL_MODES
+from numerical import NUMERICAL_MODES, TARGET_PROFILES
 from receipts import write_receipt
 
 
@@ -460,6 +460,8 @@ def main(argv=None):
                       'stop serving first and use the installed exporter and verified local checkpoint')
     p.add_argument('--numerical-mode', choices=NUMERICAL_MODES,
                    help='trace adds first-row layer diagnostics to the strict short checks')
+    p.add_argument('--numerical-profile', choices=TARGET_PROFILES,
+                   help='target kernel overlay, not a compiled or speculative graph (default: control)')
     p.add_argument('--quick', action='store_true', help='small suite with 512-token retrieval by default')
     p.add_argument('--sizes', type=parse_sizes, help='comma-separated prepared prompt-token budgets')
     p.add_argument('--effort', choices=EFFORTS, default='low')
@@ -475,6 +477,10 @@ def main(argv=None):
     sizes = args.sizes or (QUICK_SIZES if args.quick else DEFAULT_SIZES)
     if args.numerical_mode and not args.numerical:
         p.error('--numerical-mode requires --numerical')
+    if args.numerical_profile and not args.numerical:
+        p.error('--numerical-profile requires --numerical')
+    if args.numerical_mode == 'trace' and args.numerical_profile not in (None, 'control'):
+        p.error('trace requires the original control layer boundaries')
     if not 0 <= args.seed < 1 << 32:
         p.error('--seed must fit an unsigned 32-bit integer')
     if args.port and args.port > 65535:
@@ -491,7 +497,7 @@ def main(argv=None):
     try:
         if args.numerical:
             from numerical import launch
-            return launch(args.numerical_mode or 'both', args.receipt)
+            return launch(args.numerical_mode or 'both', args.receipt, args.numerical_profile or 'control')
         if args.compare:
             report = comparison(*(read_receipt(path) for path in args.compare))
             failed = not report['passed']

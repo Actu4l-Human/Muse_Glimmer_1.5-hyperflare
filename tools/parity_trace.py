@@ -221,6 +221,7 @@ class ParityTrace:
     REFERENCE_ONE = 'reference_one_micro'
     REFERENCE_FLASHINFER = 'reference_one_flashinfer_math'
     REFERENCE_HARDWARE = 'reference_one_sm121_native_projections'
+    REFERENCE_PADDED_NORMS = 'reference_one_sm121_native_projections_padded_norms'
     PREFILL_ONE = 'padded_prefill_one'
     PREFILL_FIVE = 'padded_prefill_five'
     DECODE_ONE = 'standalone_decode_one'
@@ -262,7 +263,9 @@ class ParityTrace:
             pairs += ((self.REFERENCE_HARDWARE, self.REFERENCE_ONE),
                       (self.REFERENCE_HARDWARE, self.REFERENCE_FLASHINFER),
                       (self.PREFILL_ONE, self.REFERENCE_HARDWARE),
-                      (self.DECODE_ONE, self.REFERENCE_HARDWARE))
+                      (self.DECODE_ONE, self.REFERENCE_HARDWARE),
+                      (self.REFERENCE_PADDED_NORMS, self.REFERENCE_HARDWARE),
+                      (self.PREFILL_ONE, self.REFERENCE_PADDED_NORMS))
         for candidate, baseline in pairs:
             name = f'{candidate}/{baseline}'
             logits.append(compare_logits(name, 1, self.logits[candidate], self.logits[baseline]))

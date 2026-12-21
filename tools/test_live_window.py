@@ -29,6 +29,7 @@ class PatchTests(unittest.TestCase):
             patch(source + '\nfrom .pool import resolve_kv_dtype\n')
 
 
+@unittest.skipUnless(__name__ == '__main__', 'run directly with the managed CUDA Python')
 class LiveWindowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

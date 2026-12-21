@@ -27,7 +27,7 @@ import tomllib
 import bootstrap
 from checkpoint import MODEL_ID, TARGET
 from prepare import config_path, configure, existing_marker, prepare
-from profiles import MAX_ACTIVE, PROFILES
+from profiles import PROFILES
 from ready import ApiError, probe
 
 
@@ -63,7 +63,7 @@ def options(action, argv):
     if action == 'start':
         parser.add_argument('mode', nargs='?', choices=['restart'], help='replace an existing managed server')
         parser.add_argument('--core', default=env.get('FLARE_CORE'), help='absolute path to a prepared Glimmer core')
-        parser.add_argument('--parallel', default=env.get('PARALLEL', str(MAX_ACTIVE)), help='concurrent requests (1–4)')
+        parser.add_argument('--parallel', default=env.get('PARALLEL'), help='concurrent requests (up to profile capacity)')
         parser.add_argument('--context', default=env.get('CONTEXT', '1114112'), help='shared KV pool in tokens')
         parser.add_argument('--foreground', action='store_true', help='stay attached to Flare')
     parser.add_argument('--dry-run', action='store_true', help='print the plan without writing or starting anything')
@@ -84,7 +84,8 @@ def options(action, argv):
         return args
     if args.core and args.profile != PROFILES['control']:
         raise LaunchError('an explicit FLARE_CORE cannot be combined with a non-control profile')
-    args.parallel = number(args.parallel, 'PARALLEL', MAX_ACTIVE)
+    args.parallel = number(str(args.profile.slots) if args.parallel is None else args.parallel,
+                           'PARALLEL', args.profile.slots)
     args.context = number(args.context, 'CONTEXT', 1114112)
     if args.context < args.profile.chunk:
         raise LaunchError(f'CONTEXT must cover at least the {args.profile.chunk}-token prefill chunk')
@@ -153,6 +154,17 @@ def resolve_core(args):
         return None
     if not Path(path).is_absolute() or '\n' in path or '\r' in path:
         raise LaunchError(f'invalid {args.marker}; run scripts/prepare.sh')
+    # Several overlays have identical signed graph geometry. A stale marker must
+    # not turn a control run into an experiment, or label one trial as another.
+    state = args.marker.parent
+    actual = Path(path).resolve()
+    if args.profile.experiment:
+        root = args.profile.exporter().core_cache(args.profile.experiment, state)
+        matches = actual.is_relative_to(root.resolve())
+    else:
+        matches = not actual.is_relative_to((state / 'cores/experimental').resolve())
+    if not matches:
+        raise LaunchError('experimental cache does not match the selected profile; re-export it')
     return path
 
 
@@ -387,7 +399,7 @@ def _needs_review(store, publisher):
                    and entry.get('namespace') == publisher['namespace'] for entry in trusted)
 
 
-def start(args, state, record, active, lock_fd):
+def start(args, state, record, active, lock_fd, *, trace=False):
     key = read_key(args.key_file)
     if args.disk != '0':
         args.cache_dir.mkdir(mode=0o700, exist_ok=True)
@@ -440,7 +452,7 @@ def start(args, state, record, active, lock_fd):
         # A model ID alone does not distinguish a stale/wrong export record.
         spec = report.get('speculation') or {}
         profile = args.profile
-        if (model.get('prefill_chunk_size') != profile.chunk
+        if (model['max_active'] != profile.slots or model.get('prefill_chunk_size') != profile.chunk
                 or (profile.drafts and (spec.get('fixed_width') != profile.drafts + 1
                                         or spec.get('token_capacity') != profile.rows))
                 or (not profile.drafts and spec.get('widths'))):
@@ -458,6 +470,12 @@ def start(args, state, record, active, lock_fd):
     if active:
         stop(active, record, args.stop_timeout)
     nonce = secrets.token_hex(24)
+    if trace:
+        # profile.sh starts Nsight under env -i. Without QUADD_CUDA_CONFIG,
+        # its injected child records whole graphs even in --cuda-graph-trace=node.
+        env.update({k: v for k, v in os.environ.items()
+                    if k in ('LD_PRELOAD', 'CUPTI_PROFILE_MODE', 'TRACE_START_IMMEDIATELY')
+                    or k.startswith(('NSYS_', 'QUADD_', 'CUDA_INJECTION'))})
     env['GLIMMER_LAUNCH_ID'] = nonce
     log = state / 'flare.log'
     if args.foreground:

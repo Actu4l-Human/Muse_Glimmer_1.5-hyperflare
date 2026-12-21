@@ -197,6 +197,14 @@ class NumericalTraceTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertIn('numerical qualification (trace)', output.getvalue())
 
+    def test_trace_rejects_overlays_with_missing_taps_and_no_target_experiments(self):
+        for flags in (['--numerical-profile', 'swiglu'],
+                      ['--numerical', '--numerical-profile', 'selector'],
+                      ['--numerical', '--numerical-mode', 'trace', '--numerical-profile', 'fused']):
+            with self.subTest(flags=flags), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as stopped:
+                qualify.main([*flags, '--dry-run'])
+            self.assertEqual(stopped.exception.code, 2)
+
     def test_first_small_difference_is_not_mislabeled_as_below_cosine_landmark(self):
         rows = [dict(component='embedding', finite=True, different_values=0, cosine=1.0),
                 dict(layer_index_0_based=0, component='q_projection', finite=True, different_values=1, cosine=0.999),

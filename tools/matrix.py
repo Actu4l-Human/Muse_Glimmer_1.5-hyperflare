@@ -55,22 +55,26 @@ def parse_args():
         parser.error('sizes must be distinct integers 1024..262143')
     if os.getenv('FLARE_CORE') or os.getenv('HOST', '127.0.0.1') != '127.0.0.1':
         parser.error('the matrix requires named cores and a dedicated loopback listener; unset FLARE_CORE and HOST')
-    parallel = int(os.getenv('PARALLEL', str(MAX_ACTIVE)))
-    if (('decode' in args.modes and max(map(int, args.clients)) > parallel)
-            or ('cache' in args.modes and args.cache_clients > parallel)):
+    capacity = min(PROFILES[name].slots for name in args.profiles)
+    parallel = os.getenv('PARALLEL', str(capacity))
+    if parallel not in {str(n) for n in range(1, capacity + 1)}:
+        parser.error(f'PARALLEL must be in 1..{capacity} for the selected profiles')
+    args.parallel = int(parallel)
+    if (('decode' in args.modes and max(map(int, args.clients)) > args.parallel)
+            or ('cache' in args.modes and args.cache_clients > args.parallel)):
         parser.error('requested clients exceed PARALLEL')
     args.dry_run |= os.environ['DRY_RUN'] == '1'
     return args
 
 
 @contextmanager
-def session(plan, state, lock):
+def session(plan, state, lock, *, trace=False):
     record = state / 'service.json'
     with service.owned_process(record) as active:
         if active:
             raise service.LaunchError('a managed service is already running; stop it before benchmarking')
     configure(state)
-    child, snapshot = service.start(plan, state, record, None, lock.fileno())
+    child, snapshot = service.start(plan, state, record, None, lock.fileno(), trace=trace)
     try:
         # This is our unreaped child. Do not rediscover it from mutable on-disk state.
         _, _, command, _ = service.recorded_identity(record, snapshot)
@@ -112,10 +116,11 @@ def workloads(args, disk):
 
 def measure(args, output, state, lock, results):
     for index, name in enumerate(args.profiles, 1):
-        plan = service.options('start', ['--profile', name])
+        plan = service.options('start', ['--profile', name, '--parallel', str(args.parallel)])
         jobs = list(workloads(args, plan.disk != '0'))
         if args.dry_run:
-            print(f'{index}: {name} ({plan.profile.fingerprint()[:12]}) ' + ', '.join(label for label, _ in jobs))
+            print(f'{index}: {name} ({plan.profile.fingerprint()[:12]}) parallel={plan.parallel} '
+                  + ', '.join(label for label, _ in jobs))
             continue
         # Only the prime/restore pair should ever share disk state across launches.
         cache = tempfile.TemporaryDirectory(dir=state, prefix='matrix-cache-') if plan.disk != '0' else nullcontext()

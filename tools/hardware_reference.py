@@ -108,6 +108,7 @@ class _NativeProjections:
         self.session = session
         self.executions = {}
         self.launches = {}
+        self.measure = True
         self.timing = defaultdict(list)
         self.same_input = []
         self.qdq = {'micro': [], 'flashinfer': []}
@@ -136,12 +137,19 @@ class _NativeProjections:
                                                expected_m=rows, allow_bf16_atomic_reduction=True)
             plan = blockscaled.plan(replace(query, workspace_form='provided', workspace_nbytes=None))
 
-            self.session.prepare((plan.request(name=f'hardware_reference.{component}',
-                                               prepare_call=lambda _: PreparedCall(run=lambda: None)),))
+            workspace = None
+
+            def bind(state):
+                nonlocal workspace
+                workspace = torch.empty(state.required_workspace, dtype=torch.uint8, device=values.device)
+                payload, scale_mma, multiplier, _ = blockscaled.weight_parts(weight)
+                return PreparedCall(run=lambda: state.run(source, payload, scale_mma, multiplier, out=output,
+                                                          workspace=workspace, activation_scale=reciprocal))
+
+            self.session.prepare((plan.request(name=f'hardware_reference.{component}', prepare_call=bind),))
             state = plan.prepared.state
             if state.config.mode != mode:
                 raise RuntimeError(f'{component}: native plan did not select {mode} arithmetic')
-            workspace = torch.empty(state.required_workspace, dtype=torch.uint8, device=values.device)
             self.executions[geometry] = (plan, source if rows != 1 else None, output, workspace, _describe_plan(plan))
         plan, staged, output, workspace, desc = self.executions[geometry]
         self.launches[layer, component] = desc
@@ -152,9 +160,13 @@ class _NativeProjections:
         def launch():
             blockscaled.mm(source, weight, out=output, plan=plan, workspace=workspace)
 
-        # Warm the same operands; CUDA-event intervals contain only the native
-        # launch (including packing on W4A4), not compilation/repack/copies/math.
+        # The paired norm-shape replay needs the same projections but no
+        # duplicate timings, micro-reference comparisons or QDQ measurements.
+        width = sum(part.packed.shape[0] for part in parts)
         launch()
+        if not self.measure:
+            return output[:1, :width].clone()
+        # CUDA-event intervals contain only the warmed native launch.
         events = [(torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
                   for _ in range(_TIMED_LAUNCHES)]
         for start, end in events:
@@ -169,7 +181,7 @@ class _NativeProjections:
             qdq = _activation_row(workspace, state.offsets[0], logical_k, weight.padded_in_features,
                                   reciprocal.reciprocal())
             self._compare_qdq(layer, component, flat[0], qdq, activation)
-        return output[:1, :sum(part.packed.shape[0] for part in parts)].clone()
+        return output[:1, :width].clone()
 
     def _compare_qdq(self, layer, component, values, candidate, input_scale):
         from hyperflare_recipes.reference.qwen38_quant import _nvfp4_activation_unscaled
@@ -190,6 +202,8 @@ class _NativeProjections:
                         rows=rows, row_alignment=row_alignment)
         widths = tuple(part.packed.shape[0] for part in parts)
         results = raw.view(*values.shape[:-1], -1).split(widths, dim=-1)
+        if not self.measure:
+            return results
         for part, result, name in zip(parts, results, names, strict=True):
             if component == 'lm_head':
                 # Native uses the full N in one launch. Bound only the independent FP32 math memory.
@@ -223,8 +237,12 @@ class _NativeProjections:
             'shared_with_runtime': 'b12x_native_projection_implementations_not_weights_buffers_or_outputs',
             'remaining_differences': (
                 'Transformers embedding decode/norm, RMS/QK norms, RoPE, eager attention, gating, SwiGLU '
-                'and residuals are not replaced by runtime stages. Only layer projections see '
-                'zero-filled padding; no paged KV or runtime request state is used. No bitwise guarantee.'),
+                'and residuals are not replaced by runtime stages. No paged KV or runtime request state is used.'),
+            'centered_norm_shape_control': (
+                'Both forwards use 128-row native decoder projections and one real token. The paired forward '
+                'also pads the four centered layer norms to [128, hidden_size] and selects row zero. '
+                'Q/K, embedding and final norms are unchanged. Timings and same-input comparisons use '
+                'the first forward only.'),
             'runtime_launches': _launch_comparison(self.launches, runtime),
             'same_input_bf16_projection_native_vs_pinned_micro': summarize_components(self.same_input, minimum_cosine),
             'same_input_qdq_scope': (
@@ -258,7 +276,7 @@ def _launch_comparison(native, runtime):
     return descriptions
 
 
-def first_token(snapshot, token, device, tape, runtime_plans, minimum_cosine):
+def first_token(snapshot, token, device, tape, padded_tape, runtime_plans, minimum_cosine):
     """Read checkpoint weights afresh, with no Hyperflare model alive or runtime tensors as inputs."""
     import json
     import torch
@@ -282,13 +300,26 @@ def first_token(snapshot, token, device, tape, runtime_plans, minimum_cosine):
     inputs = decode_nvfp4(reader.read(embed + '.weight', extent), reader.read(embed + '.weight_scale', extent),
                           reader.read(embed + '.weight_scale_2')).bfloat16()[None]
     hidden = MuseGlimmerRMSNorm(eps=cfg.rms_norm_eps, with_scale=False)(inputs)
-    tape.record(None, 'embedding', inputs[0, 0])
-    tape.record(None, 'embedding_norm', hidden[0, 0])
+    padded_hidden = hidden
+    for target in (tape, padded_tape):
+        target.record(None, 'embedding', inputs[0, 0])
+        target.record(None, 'embedding_norm', hidden[0, 0])
     pos = torch.zeros((1, 1), dtype=torch.long, device=device)
     rotary = MuseGlimmerTextRotaryEmbedding(cfg).to(device)(hidden, pos)
     kwargs = dict(config=cfg, inputs_embeds=hidden, attention_mask=None, past_key_values=None, position_ids=pos)
     masks = {'full_attention': create_causal_mask(**kwargs),
              'sliding_attention': create_sliding_window_causal_mask(**kwargs)}
+
+    norm_input = hidden.new_zeros((_PREFILL_ROWS, cfg.hidden_size))
+
+    class PaddedNorm(torch.nn.Module):
+        def __init__(self, module):
+            super().__init__()
+            self.module = module
+
+        def forward(self, values):
+            norm_input[0].copy_(values[0, 0])
+            return self.module(norm_input)[:1].view_as(values)
 
     class Projection(torch.nn.Module):
         def __init__(self, group, index):
@@ -325,19 +356,33 @@ def first_token(snapshot, token, device, tape, runtime_plans, minimum_cosine):
                     setattr(module, name, Projection(group, j))
             reader.install(layer, f'{prefix}.layers.{i}')
             layer.eval()
+            options = dict(attention_mask=masks[layer_type], position_ids=pos,
+                           position_embeddings=rotary if cfg.layer_rope_theta[i] else None)
+            native.measure = True
             with reference_layer(tape, layer, i):
-                hidden = layer(hidden, attention_mask=masks[layer_type], position_ids=pos,
-                               position_embeddings=rotary if cfg.layer_rope_theta[i] else None)
+                hidden = layer(hidden, **options)
+            native.measure = False
+            for name in ('input_layernorm', 'post_attention_layernorm',
+                         'pre_feedforward_layernorm', 'post_feedforward_layernorm'):
+                setattr(layer, name, PaddedNorm(getattr(layer, name)))
+            with reference_layer(padded_tape, layer, i):
+                padded_hidden = layer(padded_hidden, **options)
             del layer, module, group
         norm = MuseGlimmerRMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
         norm.weight = torch.nn.Parameter(reader.read(prefix + '.norm.weight'), requires_grad=False)
-        normalized = norm(hidden[0]).contiguous()
-        tape.record(None, 'final_norm', normalized[0])
         head = read_nvfp4_projection(reader, 'lm_head')
-        raw, = native.group(normalized, (head,), layer=None, component='lm_head', names=('lm_head',),
-                            activation_scaled=False, rows=1, row_alignment=64)
-        logits = (torch.tanh(raw[0, :cfg.vocab_size] * cfg.output_multiplier / cfg.final_logit_softcapping)
-                  * cfg.final_logit_softcapping).float().cpu()
+
+        def finish(values, target, *, measure):
+            native.measure = measure
+            normalized = norm(values[0]).contiguous()
+            target.record(None, 'final_norm', normalized[0])
+            raw, = native.group(normalized, (head,), layer=None, component='lm_head', names=('lm_head',),
+                                activation_scaled=False, rows=1, row_alignment=64)
+            return (torch.tanh(raw[0, :cfg.vocab_size] * cfg.output_multiplier / cfg.final_logit_softcapping)
+                    * cfg.final_logit_softcapping).float().cpu()
+
+        logits = finish(hidden, tape, measure=True)
+        padded_logits = finish(padded_hidden, padded_tape, measure=False)
         report = native.report(runtime_plans, minimum_cosine)
     report['diagnostic_wall_seconds_including_checkpoint_plan_preparation_and_comparisons'] = perf_counter() - start
-    return logits, report
+    return logits, padded_logits, report
