@@ -330,6 +330,36 @@ def run_mode(snapshot, config, tokenizer, mode):
                                  kv_cache_dtype='bf16')
         with prepare(snapshot, opts) as model:
             whole, observed = observe(model, tokens, single, steps, trace=trace)
+            if trace is not None:
+                from hardware_reference import runtime_projection_plans
+
+                forwards = next(v for v in model.resources if isinstance(v, dict) and 'decode1' in v)
+                try:
+                    plans = runtime_projection_plans(forwards['prefill128'].decoder)
+                except (AttributeError, RuntimeError, ValueError) as error:
+                    # A diagnostic metadata change must not alter the strict result.
+                    trace.hardware = {'runtime_plan_inspection_error': type(error).__name__}
+                    print(f'hardware-reference runtime plan inspection: {error}', file=sys.stderr)
+                    plans = {}
+                del forwards
+        if trace is not None:
+            from hardware_reference import first_token
+            from ignition.errors import FlareError
+            from parity_trace import FirstRow
+            from triton.errors import TritonError
+
+            torch.cuda.empty_cache()
+            tape = FirstRow()
+            try:
+                logits, diagnostics = first_token(snapshot, tokens[0], torch.device('cuda'), tape, plans, MIN_COSINE)
+                tape.checked_rows(trace.layer_types)
+            except (ImportError, OSError, RuntimeError, ValueError, FlareError, TritonError) as error:
+                trace.hardware['error'] = type(error).__name__
+                print(f'hardware-reference diagnostic: {error}', file=sys.stderr)
+            else:
+                trace.tapes[trace.REFERENCE_HARDWARE] = tape
+                trace.logits[trace.REFERENCE_HARDWARE] = logits
+                trace.hardware.update(diagnostics)
     step_path = 'chunked_prefill' if long else 'incremental_decode'
     final = len(tokens)
     differences = [compare_logits('single_prefill/reference', final, whole, expected[final]),

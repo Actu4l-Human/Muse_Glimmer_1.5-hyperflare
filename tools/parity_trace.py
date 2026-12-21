@@ -220,6 +220,7 @@ class ParityTrace:
     REFERENCE_FIVE = 'reference_five_micro'
     REFERENCE_ONE = 'reference_one_micro'
     REFERENCE_FLASHINFER = 'reference_one_flashinfer_math'
+    REFERENCE_HARDWARE = 'reference_one_sm121_native_projections'
     PREFILL_ONE = 'padded_prefill_one'
     PREFILL_FIVE = 'padded_prefill_five'
     DECODE_ONE = 'standalone_decode_one'
@@ -231,6 +232,7 @@ class ParityTrace:
         self.quantization = []
         self.logits = {}
         self.forwards = {}
+        self.hardware = {}
         self.layer_types = ()
         self.head_dim = self.head_groups = None
 
@@ -250,12 +252,18 @@ class ParityTrace:
         checked = {path: tape.checked_rows(self.layer_types) for path, tape in self.tapes.items()}
         comparisons = {}
         logits = []
-        for candidate, baseline in (
+        pairs = (
             (self.REFERENCE_FIVE, self.REFERENCE_ONE), (self.REFERENCE_FLASHINFER, self.REFERENCE_ONE),
             (self.PREFILL_FIVE, self.PREFILL_ONE), (self.PREFILL_ONE, self.REFERENCE_ONE),
             (self.PREFILL_FIVE, self.REFERENCE_FIVE), (self.PREFILL_ONE, self.REFERENCE_FLASHINFER),
             (self.DECODE_ONE, self.PREFILL_ONE), (self.DECODE_ONE, self.REFERENCE_ONE),
-        ):
+        )
+        if self.REFERENCE_HARDWARE in checked:
+            pairs += ((self.REFERENCE_HARDWARE, self.REFERENCE_ONE),
+                      (self.REFERENCE_HARDWARE, self.REFERENCE_FLASHINFER),
+                      (self.PREFILL_ONE, self.REFERENCE_HARDWARE),
+                      (self.DECODE_ONE, self.REFERENCE_HARDWARE))
+        for candidate, baseline in pairs:
             name = f'{candidate}/{baseline}'
             logits.append(compare_logits(name, 1, self.logits[candidate], self.logits[baseline]))
             a, order = checked[candidate]
@@ -281,6 +289,7 @@ class ParityTrace:
         return {'input_position_1_based': 1, 'layer_types': self.layer_types,
                 'component_cosine_landmark_not_a_gate': minimum_cosine,
                 'hyperflare_forwards': self.forwards,
+                'hardware_reference_diagnostic_only': self.hardware,
                 'standalone_decode_forced_pending_token': True,
                 'first_token_logits_diagnostic_only': logits,
                 'first_row_comparisons': comparisons, 'causal_first_row_attention_vs_own_v': single_key,
