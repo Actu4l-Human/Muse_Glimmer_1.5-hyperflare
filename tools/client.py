@@ -22,7 +22,7 @@ SAMPLING = ('temperature', 'top_p', 'top_k', 'min_p', 'repetition_penalty',
 FINISH = {'stop', 'length', 'tool_calls', 'function_call', 'content_filter', 'abort'}
 EFFORTS = ('low', 'medium', 'high', 'xhigh')
 SAFE_NUMBERS = ('n', 'reasoning', 'prompt', 'cached', 'first_s', 'visible_s', 'wall_s',
-                'reasoning_s', 'tool_s', 'last_s', 'draft', 'accepted', 'verify_rounds',
+                'reasoning_s', 'tool_s', 'last_s', 'token_first_s', 'token_last_s', 'draft', 'accepted', 'verify_rounds',
                 'server_prefill_s', 'server_decode_s')
 
 
@@ -79,6 +79,7 @@ class ChatStream:
         self.spec = {}
         self.finish = None
         self.first = self.visible = self.reasoning = self.tool = self.last = None
+        self.token_first = self.token_last = None
 
     def on_tool(self, item):
         index = count_value(item.get('index'))
@@ -118,13 +119,17 @@ class ChatStream:
                 self.on_tool(call)
             if visible:
                 self.content.append(text)
-                if self.visible is None:
+                if self.visible is None and text.strip():
                     self.visible = elapsed
             if reasoning and self.reasoning is None:
                 self.reasoning = elapsed
             if calls and self.tool is None:
                 self.tool = elapsed
-            if visible or reasoning or calls or choice.get('token_ids'):
+            if choice.get('token_ids'):
+                if self.token_first is None:
+                    self.token_first = elapsed
+                self.token_last = elapsed
+            if visible or reasoning or calls:
                 if self.first is None:
                     self.first = elapsed
                 self.last = elapsed
@@ -158,6 +163,7 @@ class ChatStream:
         return {'content': ''.join(self.content), 'tool_calls': [self.tools[i] for i in sorted(self.tools)],
                 'finish': self.finish, 'n': n, 'reasoning': reasoning, 'prompt': prompt, 'cached': cached,
                 'first_s': self.first, 'visible_s': self.visible, 'wall_s': wall, 'last_s': self.last,
+                'token_first_s': self.token_first, 'token_last_s': self.token_last,
                 'reasoning_s': self.reasoning, 'tool_s': self.tool, 'draft': draft, 'accepted': accepted,
                 'verify_rounds': count_value(self.spec.get('spec_verify_ct')),
                 'server_prefill_s': seconds('prompt_ms'), 'server_decode_s': seconds('predicted_ms')}
@@ -280,6 +286,18 @@ class Client:
             raise ClientError(f'{path}: missing token count')
         return value
 
+    def visible_tokens(self, content):
+        """Retokenize visible text alone, without template, reasoning or control tokens."""
+        if not content:
+            return 0
+        if self.backend != 'hyperflare':
+            return None
+        value = count_value(self._json('/tokenize', {'model': self.model, 'prompt': content,
+                                                     'add_special_tokens': False}).get('count'))
+        if value is None:
+            raise ClientError('/tokenize: missing visible text token count')
+        return value
+
     def chat(self, messages, *, effort='low', max_tokens=512, seed=42, cache_salt=None,
              temperature=1.0, top_p=0.95, top_k=64, **extra):
         overrides = {'model', 'stream', 'stream_options', 'max_completion_tokens', 'reasoning_effort'}
@@ -292,7 +310,7 @@ class Client:
             'model': self.model, 'messages': messages, 'max_tokens': max_tokens, 'seed': seed,
             'stream': True, 'stream_options': {'include_usage': True},
         }
-        if self.backend == 'hyperflare' and cache_salt is not None:
+        if cache_salt is not None:
             body['cache_salt'] = cache_salt
         if self.backend == 'sglang':
             unsupported = {'core_parameters', 'return_token_ids', 'return_token_timestamps', 'thinking_token_budget'}

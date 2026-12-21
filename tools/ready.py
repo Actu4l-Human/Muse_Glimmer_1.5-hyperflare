@@ -49,7 +49,7 @@ def probe(port, model, key, timeout):
         raise ApiError('/v1/models did not advertise exactly the expected model')
     chat = '/v1/chat/completions'
     body = {'model': model, 'messages': [{'role': 'user', 'content': 'Reply with exactly OK.'}],
-            'temperature': 0, 'reasoning_effort': 'low', 'max_tokens': 512}
+            'reasoning_effort': 'low', 'max_tokens': 512}
     if key:
         request(chat, body | {'max_tokens': 1}, anonymous=True)
     choices = request(chat, body).get('choices')

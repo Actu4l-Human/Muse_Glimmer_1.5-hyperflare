@@ -11,11 +11,11 @@ import re
 import sys
 
 from checkpoint import TARGET
-from client import Client, ClientError, safe_row
+from client import Client, ClientError, EFFORTS, safe_row
 from receipts import write_receipt
 
 
-SUITE = 'glimmer-behavior-v1'
+SUITE = 'glimmer-behavior-v2'
 SAMPLING = {'temperature': 1.0, 'top_p': 0.95, 'top_k': 64}
 DEFAULT_SIZES = (1024, 8192, 32768)
 QUICK_SIZES = (512,)
@@ -138,7 +138,7 @@ def grade(case, reply):
                 'tool_finish': reply['finish'] == 'tool_calls',
                 **object_checks(answer_object(function.get('arguments')), case.answer)}
     checks = {'no_tool_calls': not calls, 'stop_finish': reply['finish'] == 'stop'}
-    if case.kind in ('json', 'retrieval'):
+    if case.kind in ('json', 'retrieval', 'chain'):
         fields = object_checks(answer_object(content), case.answer)
         if case.kind == 'retrieval':
             for position, key in zip(POSITIONS, case.options['keys_by_position']):
@@ -197,12 +197,14 @@ def make_cases(seed, sizes, *, quick, backend):
                    'with keys station (string), count (integer), and ready (boolean).')
     if backend == 'hyperflare':
         cases.append(Case('schema', json_prompt, 'json', response, format_options))
-        cases.append(Case('strict-tool', 'Use the room tool to reserve a room in Oslo for three '
+        # Flare 0.7.7 rejects strict:true for Glimmer's ATEM syntax. Require the named
+        # function and validate the complete argument object in grade() instead.
+        cases.append(Case('named-tool', 'Use the room tool to reserve a room in Oslo for three '
                           'nights, with a quiet room requested.', 'tool',
                           {'city': 'Oslo', 'nights': 3, 'quiet': True}, {
                               'tools': [{'type': 'function', 'function': {'name': 'reserve_room',
                                          'description': 'Reserve lodging for the given city and nights.',
-                                         'strict': True, 'parameters': schema({'city': 'string',
+                                         'parameters': schema({'city': 'string',
                                          'nights': 'integer', 'quiet': 'boolean'})}}],
                               'tool_choice': {'type': 'function', 'function': {'name': 'reserve_room'}},
                               'parallel_tool_calls': False,
@@ -225,7 +227,29 @@ def make_cases(seed, sizes, *, quick, backend):
                               {'records': records, 'decoys': decoys, 'codes': frozenset(codes),
                                'keys_by_position': tuple(keys[indices.index(i)] for i in range(3)),
                                'filler_seed': rng.getrandbits(63)}, size))
+        if not quick:
+            cases.append(chain_case(rng, size))
     return cases
+
+
+def chain_case(rng, size):
+    # Follow a ticket to two different lots, then aggregate their quantities.
+    tickets = rng.sample(range(1000, 10000), 2)
+    lots = rng.sample(range(10000, 100000), 4)
+    counts = rng.sample(range(12, 90), 4)
+    routes = [f'Ticket T{tickets[i]} covers lots L{lots[2*i]} and L{lots[2*i+1]}.' for i in range(2)]
+    entries = [f'Lot L{lot} contains {count} units.' for lot, count in zip(lots, counts)]
+    target = rng.randrange(2)
+    pairs = [(routes[i], *entries[2*i:2*i+2]) for i in range(2)]
+    # Shuffle the two chains independently; decoys can precede the relevant ticket.
+    records, decoys = (rng.sample(pair, 3) for pair in (pairs[target], pairs[1-target]))
+    prompt = (f'Which two lots does ticket T{tickets[target]} cover, and how many units are in those lots combined? '
+              'Reply only with a JSON object with string fields first and second (lot IDs including L, sorted '
+              'ascending), and integer field total.')
+    first, second = sorted(lots[2*target:2*target+2])
+    return Case(f'chain-{size}', prompt, 'chain',
+                {'first': f'L{first}', 'second': f'L{second}', 'total': sum(counts[2*target:2*target+2])},
+                {'records': records, 'decoys': decoys, 'codes': (), 'filler_seed': rng.getrandbits(63)}, size)
 
 
 def retrieval_keys(rng, style):
@@ -321,7 +345,7 @@ def qualify(client, *, backend, profile, sizes, effort, tokens, reps, seed, quic
         for case in make_cases(trial_seed, sizes, quick=quick, backend=backend):
             row = {'case': case.name, 'rep': rep, 'seed': trial_seed, 'size': case.size,
                    'passed': False, 'blank': False, 'truncated': False}
-            if case.kind == 'retrieval':
+            if case.size is not None:
                 try:
                     messages, row['prepared_prompt_tokens'] = fit_retrieval(client, case, effort)
                 except ClientError:
@@ -340,19 +364,19 @@ def qualify(client, *, backend, profile, sizes, effort, tokens, reps, seed, quic
                 rows.append(row | {'error': 'chat_request'})
                 continue
             checks = grade(case, reply)
-            if case.kind == 'retrieval':
+            if case.size is not None:
                 checks['prompt_tokens_agree'] = row['prepared_prompt_tokens'] == reply['prompt']
             row.update(metrics=safe_row(reply), checks=checks,
                        blank=not reply['content'].strip() and not reply['tool_calls'],
                        truncated=reply['finish'] in ('length', 'max_tokens', 'max_output_tokens'))
             row['passed'] = not (row['blank'] or row['truncated']) and all(checks.values())
             rows.append(row)
-    retrieval = [row for row in rows if row['size'] is not None]
+    retrieval = [row for row in rows if row['case'].startswith('retrieval-')]
     return {'suite': SUITE, 'checkpoint_revision_expected': TARGET.revision, 'served_checkpoint_verified': False,
             'backend': backend, 'operator_profile': profile, 'served_execution_mode_verified': False,
             'settings': {'sizes': list(sizes), 'effort': effort, 'tokens': tokens, 'reps': reps,
                          'seed': seed, 'quick': quick, 'sampling': SAMPLING},
-            'skipped': ['strict-tool', 'schema'] if backend == 'sglang' else [],
+            'skipped': ['named-tool', 'schema'] if backend == 'sglang' else [],
             'summary': summarize(rows), 'retrieval_positions': {
                 'attempted': len(retrieval),
                 'correct': {position: sum(row.get('checks', {}).get(position, False) for row in retrieval)
@@ -436,7 +460,7 @@ def main(argv=None):
     p.add_argument('--numerical-mode', choices=('short', 'long', 'both'), default=None)
     p.add_argument('--quick', action='store_true', help='small suite with 512-token retrieval by default')
     p.add_argument('--sizes', type=parse_sizes, help='comma-separated prepared prompt-token budgets')
-    p.add_argument('--effort', choices=('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'), default='low')
+    p.add_argument('--effort', choices=EFFORTS, default='low')
     p.add_argument('--tokens', type=positive, default=512, help='generation limit per trial')
     p.add_argument('--reps', type=positive, default=1)
     p.add_argument('--seed', type=int, default=42)
@@ -454,7 +478,8 @@ def main(argv=None):
     if args.port and args.port > 65535:
         p.error('--port must be at most 65535')
     base_cases = (5 if args.backend == 'hyperflare' else 4) + (not args.quick)
-    if not (args.compare or args.numerical) and (base_cases + 2 * len(sizes)) * args.reps > MAX_RESULTS:
+    per_size = 2 if args.quick else 3
+    if not (args.compare or args.numerical) and (base_cases + per_size * len(sizes)) * args.reps > MAX_RESULTS:
         p.error(f'qualification is limited to {MAX_RESULTS} requests; reduce --sizes or --reps')
     if args.dry_run or os.environ.get('DRY_RUN') == '1':
         print('Would run', 'numerical qualification' if args.numerical else

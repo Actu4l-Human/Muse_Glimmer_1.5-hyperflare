@@ -51,6 +51,23 @@ class VerifiedMountTests(unittest.TestCase):
             '--mount', f'type=bind,src={self.draft_file},dst=/models/draft/config.json,readonly',
         ])
 
+    def test_accepts_sharded_hub_blob_but_still_checks_its_bytes_and_location(self):
+        blob = self.hub / 'blobs' / 'a7' / ('a7' * 32)
+        blob.parent.mkdir(parents=True)
+        self.target_file.rename(blob)
+        self.target_file.symlink_to(blob)
+        args = list(sglang.mount_args(self.state, self.hub))
+        self.assertIn(f'type=bind,src={blob},dst=/models/target/model.safetensors,readonly', args)
+        blob.write_bytes(b'corrupt')
+        with self.assertRaisesRegex(ValueError, 'SHA-256 mismatch'):
+            list(sglang.mount_args(self.state, self.hub))
+        wrong_bucket = blob.parent.parent / 'b4' / blob.name
+        wrong_bucket.parent.mkdir()
+        wrong_bucket.write_bytes(b'target')
+        blob.unlink()
+        blob.symlink_to(wrong_bucket)
+        with self.assertRaisesRegex(sglang.LaunchError, 'escapes its pinned snapshot'):
+            list(sglang.mount_args(self.state, self.hub))
     def test_rejects_resolved_link_to_unrelated_file_even_if_hash_matches(self):
         self.target_file.unlink()
         self.target_file.symlink_to(self.credentials)

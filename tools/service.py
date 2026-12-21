@@ -26,7 +26,8 @@ import tomllib
 
 import bootstrap
 from checkpoint import MODEL_ID, TARGET
-from prepare import MAX_ACTIVE, PREFILL, configure, marker, prepare
+from prepare import config_path, configure, existing_marker, prepare
+from profiles import MAX_ACTIVE, PROFILES
 from ready import ApiError, probe
 
 
@@ -49,14 +50,16 @@ def number(value, name, limit):
     return int(value)
 
 
-def options():
+def options(action, argv):
     env = os.environ
-    action = sys.argv[1]
     parser = argparse.ArgumentParser(
         prog='scripts/prepare.sh' if action == 'prepare' else f'./{action}.sh', allow_abbrev=False,
         description=f'Manage {TARGET.repo} on one DGX Spark (text only).',
         epilog='See .env.example for settings. First launch requires interactive publisher review in Flare.',
     )
+    if action != 'stop':
+        parser.add_argument('--profile', choices=PROFILES, default=env.get('FLARE_PROFILE', 'control'),
+                            help='named export and serving settings (default: control)')
     if action == 'start':
         parser.add_argument('mode', nargs='?', choices=['restart'], help='replace an existing managed server')
         parser.add_argument('--core', default=env.get('FLARE_CORE'), help='absolute path to a prepared Glimmer core')
@@ -64,7 +67,7 @@ def options():
         parser.add_argument('--context', default=env.get('CONTEXT', '1114112'), help='shared KV pool in tokens')
         parser.add_argument('--foreground', action='store_true', help='stay attached to Flare')
     parser.add_argument('--dry-run', action='store_true', help='print the plan without writing or starting anything')
-    args = parser.parse_args(sys.argv[2:])
+    args = parser.parse_args(argv)
     args.action = action
     args.dry_run |= env['DRY_RUN'] == '1'
     args.stop_timeout = number(env.get('STOP_TIMEOUT', '30'), 'STOP_TIMEOUT', 3600)
@@ -72,12 +75,19 @@ def options():
         return args
     if env.get('IGNITION_BIN') and not Path(env['IGNITION_BIN']).is_absolute():
         raise LaunchError('IGNITION_BIN must be an absolute path')
+    if args.profile not in PROFILES:
+        raise LaunchError('unknown FLARE_PROFILE; use --help to list profiles')
+    args.profile = PROFILES[args.profile]
+    if args.profile.experiment and env.get('IGNITION_BIN'):
+        raise LaunchError('experimental profiles require the managed exporter; unset IGNITION_BIN')
     if action == 'prepare':
         return args
+    if args.core and args.profile != PROFILES['control']:
+        raise LaunchError('an explicit FLARE_CORE cannot be combined with a non-control profile')
     args.parallel = number(args.parallel, 'PARALLEL', MAX_ACTIVE)
     args.context = number(args.context, 'CONTEXT', 1114112)
-    if args.context < PREFILL:
-        raise LaunchError(f'CONTEXT must cover at least the {PREFILL}-token prefill chunk')
+    if args.context < args.profile.chunk:
+        raise LaunchError(f'CONTEXT must cover at least the {args.profile.chunk}-token prefill chunk')
     args.wait = number(env.get('WAIT_TIMEOUT', '600'), 'WAIT_TIMEOUT', 86400)
     args.inspect_timeout = number(env.get('INSPECT_TIMEOUT', '60'), 'INSPECT_TIMEOUT', 3600)
     args.port = number(env.get('PORT', '8888'), 'PORT', 65535)
@@ -88,7 +98,15 @@ def options():
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_./-]{0,199}', args.model):
         raise LaunchError('invalid SERVED_NAME')
     state = Path(env['STATE_DIR'])
-    args.marker = marker(state)
+    args.marker = existing_marker(state, args.profile)
+    args.memory = cache_size('PREFIX_CACHE_MEMORY_GIB')
+    args.disk = cache_size('PREFIX_CACHE_DISK_GIB')
+    work = env.get('PREFIX_CACHE_WORK_PERCENT', '5')
+    args.checkpoint_work = 0 if work == '0' else number(work, 'PREFIX_CACHE_WORK_PERCENT (or 0)', 100)
+    if args.disk != '0':
+        args.cache_dir = state / 'prefix-cache'
+        if args.stop_timeout <= 5:
+            raise LaunchError('STOP_TIMEOUT must exceed the 5s disk cache drain')
     args.managed = not env.get('FLARE_BIN')
     args.binary = env.get('FLARE_BIN') or str(bootstrap.TOOLS / 'flare/flare')
     args.trust_store = env.get('FLARE_TRUST_STORE') or str(state / 'trust.toml')
@@ -105,6 +123,13 @@ def options():
     args.foreground |= env.get('FOREGROUND') == '1'
     args.auto = env.get('PREPARE', 'auto') == 'auto'
     return args
+
+
+def cache_size(name):
+    value = os.getenv(name, '0')
+    if value == '0':
+        return value
+    return f'{number(value, name, 16)}G'
 
 
 def read_key(path):
@@ -138,12 +163,16 @@ def commands(args, core):
         common.extend(['--publisher-keys', args.publisher])
     elif not args.core or Path(core).is_relative_to((state / 'cores').resolve()):
         common.extend(['--publisher-keys', str(state / 'development-publisher.json')])
-    common.extend(['--config', str(state / 'glimmer.toml')])
+    common.extend(['--config', str(config_path(state, args.checkpoint_work))])
     inspect = [args.binary, 'inspect', *common, '--json']
     run = [args.binary, 'run', *common,
            '--gpus', '0', '--verify-weights', '--no-advertise', '--host', args.host, '--port', str(args.port),
            '--served-model-name', args.model, '--max-concurrency', str(args.parallel), '--memory-limit', '40G',
-           '--kv-cache-limit', str(args.context), '--prefix-cache-memory', '0', '--prefix-cache-disk-limit', '0']
+           '--kv-cache-limit', str(args.context), '--prefix-cache-memory', args.memory, '--prefix-cache-disk-limit', args.disk]
+    if args.disk != '0':
+        run.extend(['--prefix-cache-disk', str(args.cache_dir), '--prefix-cache-drain-on-shutdown=5s'])
+    if args.profile.adaptive:
+        run.append('--mtp-adaptive-verification')
     if os.environ['HF_HUB_OFFLINE'] == '1':
         run.append('--offline')
     if args.key_file:
@@ -360,6 +389,11 @@ def _needs_review(store, publisher):
 
 def start(args, state, record, active, lock_fd):
     key = read_key(args.key_file)
+    if args.disk != '0':
+        args.cache_dir.mkdir(mode=0o700, exist_ok=True)
+        info = args.cache_dir.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise LaunchError('prefix-cache directory must be private and owned by you')
     core = resolve_core(args)
     if core is None and active:
         raise LaunchError('stop the managed service before preparing a new core')
@@ -388,7 +422,9 @@ def start(args, state, record, active, lock_fd):
     if version != f'flare {bootstrap.VERSION}'.encode():
         raise LaunchError(f'expected Flare {bootstrap.VERSION}; unset FLARE_BIN to use the pinned runtime')
     if core is None:
-        core = prepare(state, lock_fd=lock_fd)
+        core = prepare(state, args.profile, lock_fd=lock_fd)
+    if args.checkpoint_work != 5:
+        configure(state, args.checkpoint_work)
     inspect, run = commands(args, core)
     # Authenticate the core and check the revision before replacing a working process.
     report = json.loads(subprocess.check_output(inspect, env=env, timeout=args.inspect_timeout))
@@ -400,6 +436,15 @@ def start(args, state, record, active, lock_fd):
     metadata = report.get('core')
     if not isinstance(metadata, dict) or metadata.get('signatures_verified') is not True:
         raise LaunchError('Flare could not verify core signatures')
+    if not args.core:
+        # A model ID alone does not distinguish a stale/wrong export record.
+        spec = report.get('speculation') or {}
+        profile = args.profile
+        if (model.get('prefill_chunk_size') != profile.chunk
+                or (profile.drafts and (spec.get('fixed_width') != profile.drafts + 1
+                                        or spec.get('token_capacity') != profile.rows))
+                or (not profile.drafts and spec.get('widths'))):
+            raise LaunchError('signed graph settings do not match the selected profile; re-export it')
     publisher = metadata.get('publisher')
     store = Path(args.trust_store)
     review = _needs_review(store, publisher)
@@ -451,11 +496,25 @@ def start(args, state, record, active, lock_fd):
             raise LaunchError(f'{str(startup_error) or "startup interrupted"}; '
                               f'cleanup failed: {str(cleanup_error) or "interrupted"}') from None
         raise
-    return (child, snapshot) if args.foreground else None
+    return child, snapshot
+
+
+@contextmanager
+def locked_state(state):
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = state.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise LaunchError('STATE_DIR must be private and owned by you (chmod 700)')
+    with (state / 'prepare.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise LaunchError('another start, stop or prepare is already running') from None
+        yield lock
 
 
 def main():
-    args = options()
+    args = options(sys.argv[1], sys.argv[2:])
     state = Path(os.environ['STATE_DIR'])
     record = state / 'service.json'
     stopping = args.action == 'stop'
@@ -463,7 +522,7 @@ def main():
         if stopping:
             print(f'Would stop the managed Flare process recorded in {record}')
         elif args.action == 'prepare':
-            prepare(state, dry_run=True)
+            prepare(state, args.profile, dry_run=True)
         else:
             if args.managed and not Path(args.binary).is_file():
                 print(f'Would install verified Flare {bootstrap.VERSION} at {args.binary}')
@@ -471,23 +530,15 @@ def main():
             if core is None:
                 if not args.auto:
                     raise LaunchError('no prepared core; run scripts/prepare.sh or set FLARE_CORE')
-                core = prepare(state, dry_run=True)
+                core = prepare(state, args.profile, dry_run=True)
             for command in commands(args, core):
                 print(shlex.join(command))
         return 0
     if stopping and not state.exists():
         stop(None, record, args.stop_timeout)
         return 0
-    state.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = state.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise LaunchError('STATE_DIR must be private and owned by you (chmod 700)')
     # Hold one lock across setup, preparation, inspection, and readiness.
-    with (state / 'prepare.lock').open('a') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise LaunchError('another start, stop or prepare is already running') from None
+    with locked_state(state) as lock:
         with owned_process(record) as active:
             if stopping:
                 stop(active, record, args.stop_timeout)
@@ -496,11 +547,11 @@ def main():
             if args.action == 'prepare':
                 if active:
                     raise LaunchError('stop the managed service before preparing a core')
-                prepare(state, lock_fd=lock.fileno())
+                prepare(state, args.profile, lock_fd=lock.fileno())
                 return 0
-            foreground = start(args, state, record, active, lock.fileno())
-        if foreground:
-            child, snapshot = foreground
+            launched = start(args, state, record, active, lock.fileno())
+        if launched and args.foreground:
+            child, snapshot = launched
             fcntl.flock(lock, fcntl.LOCK_UN)
             try:
                 return child.wait()

@@ -45,6 +45,32 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(benchmark.options(['--receipt', 'unused.json', '--clients', '8',
                                            '--backend', 'sglang']).lanes, 8)
 
+    def test_sglang_cold_decode_rejects_warm_or_unknown_cache_counts(self):
+        class Endpoint:
+            backend = 'sglang'
+            model = 'local-test'
+
+            def check_sampling(self, parameters):
+                pass
+
+            def chat(self, messages, *, max_tokens, **kwargs):
+                return fake_reply(n=max_tokens, cached=cached) | {'finish': 'length'}
+
+        config = args('--backend', 'sglang', '--tokens', '8')
+        with patch('benchmark.Client', return_value=Endpoint()), patch('benchmark.gpu_sample', return_value={}), \
+                patch('benchmark.scrape', return_value={}):
+            for cached in (0, 1, None):
+                report = benchmark.run(config)
+                self.assertTrue(report['checks']['full_token_budget'])
+                self.assertEqual(report['passed'], cached == 0)
+
+    def test_truncated_reasoning_is_not_a_completed_answer(self):
+        rows = [benchmark.measurement(fake_reply(content='   ') | {'finish': 'length'}),
+                benchmark.measurement(fake_reply(content='partial') | {'finish': 'length'}),
+                benchmark.measurement(fake_reply(content='done'))]
+        result = benchmark.request_summary(rows)
+        self.assertEqual((result['completed_answers'], result['truncated'], result['reasoning_only']), (1, 2, 1))
+
     def test_exact_prompt_can_recover_a_tokenization_boundary_gap(self):
         class MergeTokenizer:
             def count(self, messages, *, effort):
@@ -82,6 +108,38 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(len({case[1]['cache_salt'] for case in pressure}), 4)
         self.assertTrue(all(case[0][0] != warm[1][0] for case in pressure))
 
+    def test_cache_latency_does_not_blend_warm_and_cold_or_prompt_sizes(self):
+        class LocalClient:
+            backend = 'hyperflare'
+
+            def chat(self, messages, **kwargs):
+                size, cached, elapsed = messages
+                return fake_reply(prompt=size, cached=cached, content='OK') | {'token_first_s': elapsed}
+
+        work = [(size, 1, [('cold', (size, 0, delay), {}, 'OK', size),
+                           ('warm', (size, size - 1, .04), {}, 'OK', size)], [])
+                for size, delay in ((512, 1.), (8192, 4.))]
+        result, _ = benchmark.cache(LocalClient(), args('--mode', 'cache'), None, work)
+        latencies = {(r['target'], r['phase']): r['summary']['token_first_s']['p50'] for r in result['phases']}
+        self.assertEqual(latencies, {(512, 'cold'): 1., (8192, 'cold'): 4.,
+                                    (512, 'warm'): .04, (8192, 'warm'): .04})
+
+    def test_pressure_measures_loss_of_the_immediately_warm_private_prefix(self):
+        class Endpoint:
+            backend = 'hyperflare'
+            cached = iter((0, 510, 0))
+
+            def chat(self, messages, **kwargs):
+                return fake_reply(prompt=512, cached=next(self.cached), content=messages)
+
+        jobs = [('cold', 'original', {}, 'original', 512), ('private_warm', 'private', {}, 'private', 512)]
+        pressure = [('other', {}, 'other')]
+        with patch('benchmark.scrape', return_value={}), patch('benchmark.burst', return_value=[
+                (fake_reply(prompt=512, content='other'), 1., 2.)]):
+            perf, grading = benchmark.cache(Endpoint(), args('--mode', 'cache'), None, [(512, 1, jobs, pressure)])
+        self.assertTrue(grading['all_cases_pass'])
+        self.assertEqual(perf['pressure'][0]['victim_cached_before'], 510)
+        self.assertTrue(perf['pressure'][0]['victim_reuse_reduced'])
     def test_pressure_does_not_claim_eviction_without_counters_or_reuse_loss(self):
         class LocalClient:
             backend = 'hyperflare'
@@ -198,6 +256,9 @@ flare_generated_tokens_total 2
         calls = []
 
         class LocalClient:
+            def visible_tokens(self, content):
+                return len(content.split())
+
             def chat(self, messages, *, effort, max_tokens, **kwargs):
                 calls.append((effort, max_tokens))
                 expected = next(expected for _, question, expected in benchmark.REASONING_TASKS
@@ -209,7 +270,9 @@ flare_generated_tokens_total 2
         with ThreadPoolExecutor(max_workers=1) as pool:
             performance, grading = benchmark.reasoning(LocalClient(), config, pool)
         self.assertEqual(dict(calls), {'low': 2048, 'medium': 4096, 'high': 8192, 'xhigh': 16384})
-        self.assertEqual(grading['scores']['high'], {'correct': 3, 'total': 4})
-        self.assertEqual(grading['scores']['low'], {'correct': 4, 'total': 4})
+        self.assertEqual(grading['scores']['high']['correct'], 3)
+        self.assertEqual(grading['scores']['low']['correct'], 4)
+        self.assertEqual(grading['scores']['high']['total'], 4)
+        self.assertEqual(performance['efforts']['low']['visible_tokens']['p50'], 1)
         self.assertNotIn('correct', str(performance))
         self.assertNotIn('wrong', str((performance, grading)))

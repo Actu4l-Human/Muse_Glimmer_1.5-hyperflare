@@ -59,6 +59,24 @@ class GradingTests(unittest.TestCase):
 
 
 class QualificationTests(unittest.TestCase):
+    def test_atem_named_tool_rejects_unexpected_arguments_without_a_server_grammar(self):
+        class AtemEndpoint:
+            def chat(self, messages, *, tools, tool_choice, **options):
+                if tools[0]['function'].get('strict'):
+                    raise ClientError('strict function schemas not supported on Atem')
+                arguments = {'city': 'Oslo', 'nights': 3, 'quiet': True, 'upcharge': True}
+                call = {'type': 'function', 'id': 'call-1', 'function': {
+                    'name': tool_choice['function']['name'], 'arguments': json.dumps(arguments)}}
+                return reply(calls=[call], finish='tool_calls')
+
+        case, = (c for c in qualify.make_cases(42, [], quick=True, backend='hyperflare') if c.kind == 'tool')
+        with patch.object(qualify, 'make_cases', return_value=[case]):
+            result = qualify.qualify(AtemEndpoint(), backend='hyperflare', profile='native', sizes=[],
+                                     effort='low', tokens=512, reps=1, seed=42, quick=True)
+        row, = result['rows']
+        self.assertTrue(row['checks']['tool_name'])
+        self.assertFalse(row['checks']['fields'])
+        self.assertFalse(row['passed'])
     def test_retrieval_values_are_unique_and_spread_with_paraphrased_clues(self):
         cases = qualify.make_cases(42, [1536], quick=True, backend='hyperflare')
         literal, paraphrased = (case for case in cases if case.kind == 'retrieval')
@@ -82,6 +100,20 @@ class QualificationTests(unittest.TestCase):
         self.assertTrue(checks['start'] and checks['end'])
         self.assertFalse(checks['middle'])
 
+    def test_chain_requires_lots_from_selected_ticket_and_their_sum(self):
+        import re
+
+        for seed in range(4):
+            cases = qualify.make_cases(seed, [1024], quick=False, backend='hyperflare')
+            case, = (item for item in cases if item.kind == 'chain')
+            ledger = qualify.retrieval_messages(case, 24)[0]['content']
+            ticket = re.search(r'ticket (T\d+)', case.prompt)[1]
+            lots = sorted(re.search(rf'Ticket {ticket} covers lots (L\d+) and (L\d+)', ledger).groups())
+            units = dict(re.findall(r'Lot (L\d+) contains (\d+) units', ledger))
+            answer = dict(first=lots[0], second=lots[1], total=sum(int(units[key]) for key in lots))
+            self.assertTrue(all(qualify.grade(case, reply(json.dumps(answer))).values()))
+            answer['total'] += 1
+            self.assertFalse(qualify.grade(case, reply(json.dumps(answer)))['total'])
     def test_retrieval_fits_prepared_tokens_and_detects_chat_count_drift(self):
         class TokenCountingEndpoint:
             def count(self, messages, *, effort):

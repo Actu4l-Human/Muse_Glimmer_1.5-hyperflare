@@ -1,6 +1,5 @@
 """Foreground, loopback-only comparison with the published Spark SGLang image."""
 import argparse
-import fcntl
 from functools import partial
 from http.client import HTTPConnection, HTTPException
 import json
@@ -19,6 +18,7 @@ import time
 import uuid
 
 from checkpoint import ASSISTANT, MODEL_ID, TARGET, verify
+import service
 
 
 # AdrianBinDC/Muse-Glimmer-1.5-30B-NVFP4-SGLang-DGX-Spark pins this OCI index
@@ -56,7 +56,13 @@ def model_files(snapshot, hub, view, *, preview=False):
         if not link.is_symlink() or link.readlink() != source / name:
             raise LaunchError(f'unexpected verified view link: {link}')
         file = link.resolve(strict=True)
-        if file != real_source / name and (file.parent != blobs or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', file.name)):
+        # The Hub also deduplicates large files across repositories under
+        # hub/blobs/<first two hex digits>/<64-hex content ID>. The ID need
+        # not be the file SHA-256, so still verify the bytes below.
+        repo_blob = file.parent == blobs and re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', file.name)
+        shared_blob = (file.parent == real_hub / 'blobs' / file.name[:2]
+                       and re.fullmatch(r'[0-9a-f]{64}', file.name))
+        if file != real_source / name and not repo_blob and not shared_blob:
             raise LaunchError(f'checkpoint link escapes its pinned snapshot and blob store: {link}')
         if preview:
             if not stat.S_ISREG(file.stat().st_mode):
@@ -277,25 +283,19 @@ def main(argv=None):
             print(shlex.join([*docker_options('<private-config>'),
                               *container_args(args, '<unique-container>', '<owner>', mounts)]))
             return 0
-        try:
-            info = state.lstat()
-        except FileNotFoundError:
-            raise LaunchError('STATE_DIR has not been prepared; run scripts/prepare.sh first') from None
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise LaunchError('STATE_DIR must be a private directory owned by you (chmod 700)')
-        state = state.resolve(strict=True)
-        fd = os.open(state / 'sglang.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, 'a') as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise LaunchError('another SGLang comparison is already using this STATE_DIR') from None
+        if not state.exists():
+            raise LaunchError('STATE_DIR has not been prepared; run scripts/prepare.sh first')
+        with service.locked_state(state):
+            state = state.resolve(strict=True)
+            with service.owned_process(state / 'service.json') as active:
+                if active:
+                    raise LaunchError('a managed service is already running; stop it before starting SGLang')
             mounts = list(mount_args(state, hub))
             with tempfile.TemporaryDirectory(prefix='sglang-docker-', dir=state) as config:
                 return run_server(docker_options(config), args, mounts)
     except KeyboardInterrupt:
         return 130
-    except (KeyError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+    except (KeyError, OSError, ValueError, RuntimeError, service.LaunchError, subprocess.SubprocessError) as error:
         detail = (error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) else '')
         print(f'[sglang] ERROR: {detail or error}', file=sys.stderr)
         return 1

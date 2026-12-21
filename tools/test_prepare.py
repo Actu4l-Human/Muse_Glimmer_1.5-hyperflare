@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from checkpoint import Snapshot, verified_view
+from profiles import CONTROL, PROFILES
 import prepare
 
 
@@ -77,6 +78,32 @@ sys.exit(2 if entry.name == 'second' else 0)
                 prepare.prepare(self.state, lock_fd=lock.fileno())
         recorded = Path(prepare.marker(self.state).read_text().strip())
         self.assertEqual(recorded, self.state / 'cores/first/model.safetensors')
+
+    def test_adaptive_setting_reuses_only_matching_graphs(self):
+        def record(profile, label):
+            target = self.state / 'cores' / label
+            target.mkdir(parents=True)
+            core = target / 'model.safetensors'
+            core.write_bytes(b'signed bytes')
+            prepare.publish(self.state, [str(target)], PROFILES[profile])
+            return str(core)
+
+        original = record('control', 'baseline')
+        candidate = record('fixed32', 'candidate')
+        self.assertEqual(prepare.existing_marker(self.state, PROFILES['balanced']).read_text().strip(), candidate)
+        self.assertEqual(prepare.existing_marker(self.state, PROFILES['adaptive']).read_text().strip(), original)
+        self.assertFalse(prepare.existing_marker(self.state, PROFILES['wide']).exists())
+        with patch.object(prepare.bootstrap, 'HYPERFLARE', 'changed'):
+            self.assertFalse(prepare.existing_marker(self.state, CONTROL).exists())
+
+    def test_original_install_does_not_reexport_or_leak_into_trials(self):
+        with patch.dict(os.environ, IGNITION_BIN=''):
+            old = self.state / f'{prepare.MODEL_ID}-{prepare.bootstrap.RECIPES[:12]}.core'
+            old.write_text('/previous/core\n')
+            self.assertEqual(prepare.existing_marker(self.state, CONTROL), old)
+            self.assertFalse(prepare.existing_marker(self.state, PROFILES['prefill4k']).exists())
+            with patch.dict(prepare.bootstrap.INPUTS, {'requirements/uv.lock': 'different'}):
+                self.assertFalse(prepare.existing_marker(self.state, CONTROL).exists())
 
     def test_export_cannot_select_an_unrelated_or_ambiguous_entry(self):
         unrelated = self.target.directory(self.hub)

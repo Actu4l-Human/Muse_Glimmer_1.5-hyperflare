@@ -134,8 +134,8 @@ def options(argv=None):
         parser.error(f'{args.backend} supports at most {limit} benchmark clients')
     if args.port is not None and args.port > 65535:
         parser.error('--port must be between 1 and 65535')
-    if not 0 <= args.seed < (1 << 63) - 16:
-        parser.error('--seed must be a nonnegative 63-bit integer with room for lane offsets')
+    if not 0 <= args.seed <= (1 << 63) - 8 * args.reps:
+        parser.error('--seed must be a nonnegative 63-bit integer with room for repetition and lane offsets')
     if args.gpu_interval <= 0:
         parser.error('--gpu-interval must be positive')
     if args.mode != 'cache' and (args.cache_phase != 'exercise' or args.cache_id is not None):
@@ -320,30 +320,34 @@ def burst(client, pool, jobs):
 
 def measurement(reply):
     row = safe_row(reply)
+    row['visible_answer'] = bool(reply['content'].strip())
     n = row['n']
-    first, last, server_decode = (row.get(key) for key in ('first_s', 'last_s', 'server_decode_s'))
     row['end_to_end_tps'] = ratio(n, row['wall_s'])
-    observed_decode = last - first if last is not None and first is not None else None
-    row['observed_decode_tps'] = ratio(n - 1, observed_decode) if n > 1 else None
-    row['server_decode_tps'] = ratio(n - 1, server_decode) if n > 1 else None
+    # A text chunk can cover several tokens and omit control tokens entirely.
+    # Use the server's first-to-last committed token interval for decode rate.
+    row['server_decode_tps'] = ratio(n - 1, row.get('server_decode_s')) if n > 1 else None
     cached = row.get('cached')
     uncached = row['prompt'] - cached if cached is not None else None
     row['uncached_prefill_tps'] = ratio(uncached, row.get('server_prefill_s')) if uncached is not None else None
     # This client-side alternative also includes transport, queue and first decode.
-    row['uncached_prompt_tokens_per_ttft_s'] = ratio(uncached, first) if uncached is not None else None
+    row['uncached_prompt_tokens_per_ttft_s'] = ratio(uncached, row.get('token_first_s')) if uncached is not None else None
     return row
 
 
 def request_summary(rows):
-    keys = ('first_s', 'visible_s', 'reasoning_s', 'tool_s', 'wall_s', 'end_to_end_tps', 'observed_decode_tps',
+    keys = ('token_first_s', 'first_s', 'visible_s', 'reasoning_s', 'tool_s', 'wall_s', 'end_to_end_tps',
             'server_decode_tps', 'server_prefill_s', 'uncached_prefill_tps', 'uncached_prompt_tokens_per_ttft_s',
-            'n', 'reasoning')
+            'n', 'reasoning', 'visible_tokens')
     result = {key: summary(row.get(key) for row in rows) for key in keys}
     drafts = [row['draft'] for row in rows if row.get('draft') is not None]
     accepted = [row['accepted'] for row in rows if row.get('accepted') is not None]
     pairs = [(row['draft'], row['accepted']) for row in rows
              if row.get('draft') is not None and row.get('accepted') is not None]
     result.update({'requests': len(rows), 'generated_tokens': sum(row['n'] for row in rows),
+                   'completed_answers': sum(row['finish'] == 'stop' and row['visible_answer'] for row in rows),
+                   'truncated': sum(row['finish'] == 'length' for row in rows),
+                   'reasoning_only': sum(not row['visible_answer'] and (row.get('reasoning') or 0) > 0 for row in rows),
+                   'pooled_stream_tps': ratio(sum(row['n'] for row in rows), sum(row['wall_s'] for row in rows)),
                    'draft': sum(drafts) if drafts else None, 'accepted': sum(accepted) if accepted else None,
                    'acceptance_rate': ratio(sum(a for _, a in pairs), sum(d for d, _ in pairs)),
                    'speculation_observed_requests': len(pairs)})
@@ -353,7 +357,8 @@ def request_summary(rows):
 def decode_jobs(args, rep, lanes):
     for lane, (domain, prompt) in enumerate(DECODE_PROMPTS[:lanes]):
         messages = user(f'Work item {rep + 1}.{lane + 1}\n\n{prompt}')
-        params = dict(effort=args.effort or 'low', max_tokens=args.tokens or 512, seed=args.seed + lane,
+        params = dict(effort=args.effort or 'low', max_tokens=args.tokens or 512,
+                      seed=args.seed + max(0, rep) * args.lanes + lane,
                       cache_salt=uuid4().hex, ignore_eos=True, **chat_options(args))
         yield domain, messages, params
 
@@ -367,57 +372,37 @@ def elapsed_window(results):
     return max(end for _, _, end in results) - min(start for _, start, _ in results)
 
 
-def decode_window(results):
-    if any(reply.get('first_s') is None or reply.get('last_s') is None for reply, _, _ in results):
-        return None
-    return max(start + reply['last_s'] for reply, start, _ in results) - min(
-        start + reply['first_s'] for reply, start, _ in results)
-
-
 def decode(client, args, pool):
     rows, bursts, replicas = [], [], []
     lanes = args.lanes
     for rep in range(args.reps):
         work = list(decode_jobs(args, rep, lanes))
         elapsed = 0
-        domain_tokens = {'code': 0, 'prose': 0}
-        decode_windows = []
-        intervals = 0
+        rep_tokens = 0
         for offset in range(0, lanes, args.clients):
             group = work[offset:offset + args.clients]
             results = burst(client, pool, [(messages, params) for _, messages, params in group])
             window = elapsed_window(results)
             elapsed += window
-            decode_s = decode_window(results)
-            transitions = sum(max(0, reply['n'] - 1) for reply, _, _ in results)
-            decode_windows.append(decode_s)
-            intervals += transitions
             total = 0
             for i, ((domain, _, _), (reply, _, _)) in enumerate(zip(group, results, strict=True)):
                 rows.append({'rep': rep + 1, 'lane': offset + i + 1, 'domain': domain} | measurement(reply))
                 total += reply['n']
-                domain_tokens[domain] += reply['n']
+            rep_tokens += total
             bursts.append({'rep': rep + 1, 'clients': len(group), 'wall_s': window,
-                           'generated_tokens': total, 'aggregate_tps': ratio(total, window),
-                           'observed_aggregate_decode_tps': ratio(transitions, decode_s)})
-        observed_rate = ratio(intervals, sum(decode_windows)) if None not in decode_windows else None
-        replicas.append({'rep': rep + 1, 'wall_s': elapsed, 'generated_tokens': sum(domain_tokens.values()),
-                         'aggregate_tps': ratio(sum(domain_tokens.values()), elapsed),
-                         'observed_aggregate_decode_tps': observed_rate,
-                         'domain_tps': {domain: ratio(count, elapsed) for domain, count in domain_tokens.items()}})
+                           'generated_tokens': total, 'aggregate_tps': ratio(total, window)})
+        replicas.append({'rep': rep + 1, 'wall_s': elapsed, 'generated_tokens': rep_tokens,
+                         'aggregate_tps': ratio(rep_tokens, elapsed)})
     duration = sum(item['wall_s'] for item in replicas)
     performance = {'requests': rows, 'bursts': bursts, 'repetitions': replicas, 'warmup_bursts_excluded': 1,
                    'lanes_per_repetition': lanes, 'summary': request_summary(rows),
                    'aggregate_tps': ratio(sum(row['n'] for row in rows), duration),
                    'aggregate_tps_p50_p95': summary(item['aggregate_tps'] for item in replicas),
-                   'observed_aggregate_decode_tps_p50_p95': summary(item['observed_aggregate_decode_tps']
-                                                                     for item in replicas),
-                   'domains': {domain: request_summary([row for row in rows if row['domain'] == domain]) |
-                               {'aggregate_tps': ratio(sum(row['n'] for row in rows if row['domain'] == domain),
-                                                       duration)}
+                   'domains': {domain: request_summary([row for row in rows if row['domain'] == domain])
                                for domain in ('code', 'prose')}}
     return performance, {'full_token_budget': all(row['n'] == (args.tokens or 512) and row['finish'] == 'length'
-                                                   for row in rows)}
+                                                   for row in rows),
+                         'cold_cache_counts': all(row.get('cached') == 0 for row in rows)}
 
 
 FIXTURE = ('\nEntry {i:06}: The station ledger records a temperature observation, a scheduled inspection, '
@@ -478,15 +463,19 @@ def prepare_prefill(client, args):
             jobs = []
             for lane in range(args.clients):
                 nonce = uuid4().hex
+                tag = f'{args.seed}.{rep}.{lane}'
 
                 def make(text):
-                    return user(f'Independent archive sample {nonce}. Treat this as fixture data.\n{text}\n\n'
+                    return user(f'Independent archive sample {tag}. Treat this as fixture data.\n{text}\n\n'
                                 'Implement a Python parser for these ledger entries. Return Python code ONLY, '
                                 'with no markdown or explanation.')
 
                 messages = exact_messages(client, target, effort, make, filler)
-                jobs.append((messages, dict(effort=effort, cache_salt=nonce, max_tokens=args.tokens or 128,
-                                            seed=args.seed + lane, **chat_options(args))))
+                params = dict(effort=effort, cache_salt=nonce, max_tokens=args.tokens or 128,
+                              seed=args.seed + lane, **chat_options(args))
+                if args.backend == 'hyperflare':
+                    params['return_token_ids'] = True
+                jobs.append((messages, params))
             work.append((target, rep + 1, jobs))
     return work
 
@@ -498,9 +487,8 @@ def prefill(client, args, pool, work):
             rows.append({'target': target, 'rep': rep, 'lane': index} | measurement(reply))
     sizes = [{'target': target, 'summary': request_summary([row for row in rows if row['target'] == target])}
              for target in args.sizes]
-    quality = {'exact_prompt_counts': all(row['prompt'] == row['target'] for row in rows)}
-    if client.backend == 'hyperflare':
-        quality['cold_cache_counts'] = all(row.get('cached') == 0 for row in rows)
+    quality = {'exact_prompt_counts': all(row['prompt'] == row['target'] for row in rows),
+               'cold_cache_counts': all(row.get('cached') == 0 for row in rows)}
     return {'requests': rows, 'sizes': sizes}, quality
 
 
@@ -517,11 +505,19 @@ def cache_prompt(client, target, effort, namespace, filler):
     return messages, {'role': 'user', 'content': question.format('evening')}, codes
 
 
-def cache_case(client, args, target, namespace, filler):
+def cache_case(client, args, target, namespace, filler, rep=0):
     effort = args.effort or 'low'
-    messages, other_question, (first, second) = cache_prompt(client, target, effort, namespace, filler)
+
+    def archive(lane):
+        # Vary only the hidden cache salt between matched trials.
+        tag = uuid5(NAMESPACE_URL, f'glimmer/{args.seed}/{target}/{rep}/{lane}').hex
+        return cache_prompt(client, target, effort, tag, filler)
+
+    messages, other_question, (first, second) = archive(0)
     primary = dict(effort=effort, cache_salt=namespace, max_tokens=args.tokens or 512,
                    seed=args.seed, **chat_options(args))
+    if client.backend == 'hyperflare':
+        primary['return_token_ids'] = True
     phase = args.cache_phase
     if phase != 'exercise':
         return [(phase, messages, primary, first, target)], []
@@ -531,15 +527,14 @@ def cache_case(client, args, target, namespace, filler):
     jobs = [('cold', messages, primary, first, target), ('warm', messages, primary, first, target),
             ('changed_question', changed, primary, second, client.count(changed, effort=effort)),
             ('growing', growing, primary, second, client.count(growing, effort=effort))]
-    if client.backend == 'hyperflare':
-        private = primary | {'cache_salt': namespace + '-private'}
-        jobs.extend([('private_cold', messages, private, first, target),
-                     ('private_warm', messages, private, first, target)])
+    private = primary | {'cache_salt': namespace + '-private'}
+    jobs.extend([('private_cold', messages, private, first, target),
+                 ('private_warm', messages, private, first, target)])
     pressure = []
     if args.clients > 1:
         for lane in range(args.clients):
             isolated = uuid4().hex
-            prompt, _, (expected, _) = cache_prompt(client, target, effort, isolated, filler)
+            prompt, _, (expected, _) = archive(lane + 1)
             pressure.append((prompt, primary | {'cache_salt': isolated, 'seed': args.seed + lane}, expected))
     return jobs, pressure
 
@@ -551,19 +546,13 @@ def prepare_cache(client, args):
         filler = fixture_text(target)
         for rep in range(args.reps):
             namespace = uuid5(NAMESPACE_URL, f'muse-glimmer-benchmark/{prefix}/{target}/{rep}').hex
-            work.append((target, rep + 1, *cache_case(client, args, target, namespace, filler)))
+            work.append((target, rep + 1, *cache_case(client, args, target, namespace, filler, rep)))
     return work
 
 
 def grade_cache_reply(reply, expected, expected_prompt, reuse_ok):
     return {'exact_recall': reply['finish'] == 'stop' and reply['content'].strip() == expected,
             'exact_prompt_count': reply['prompt'] == expected_prompt, 'cached_count_pass': reuse_ok}
-
-
-def cold_prefix(cached, target, backend):
-    # An unsalted SGLang request can share template tokens but not a material
-    # part of the uniquely tagged archive body.
-    return cached is not None and (cached == 0 if backend == 'hyperflare' else cached < min(128, max(1, target // 2)))
 
 
 def cache(client, args, pool, work):
@@ -581,7 +570,7 @@ def cache(client, args, pool, work):
             row = measurement(reply)
             cached = row.get('cached')
             if phase in ('cold', 'prime', 'private_cold'):
-                reuse_ok = cold_prefix(cached, target, client.backend)
+                reuse_ok = cached == 0
             elif phase in ('growing', 'changed_question'):
                 reuse_ok = cached is not None and warm is not None and cached >= max(1, target // 2, warm - 128)
             else:
@@ -593,20 +582,16 @@ def cache(client, args, pool, work):
             rows.append(labels | row)
 
         if pressure:
-            _, messages, params, expected, expected_prompt = jobs[0]
-            labels = {'target': target, 'rep': rep, 'phase': 'victim_baseline'}
-            baseline = client.chat(messages, **params)
-            baseline_cached = baseline.get('cached')
-            grades.append(labels | grade_cache_reply(baseline, expected, expected_prompt,
-                          baseline_cached is not None and baseline_cached >= max(1, target // 2)))
-            rows.append(labels | measurement(baseline))
+            # Use the immediately preceding warm namespace, not a different one
+            # that the private-isolation exercise may already have evicted.
+            victim_phase, messages, params, expected, expected_prompt = jobs[-1]
+            baseline_cached = rows[-1]['cached']
             before = scrape(client)
             results = burst(client, pool, [(messages, params) for messages, params, _ in pressure])
             after = scrape(client)
             for lane, ((_, _, expected_lane), (reply, _, _)) in enumerate(zip(pressure, results, strict=True), 1):
                 labels = {'target': target, 'rep': rep, 'phase': 'pressure', 'lane': lane}
-                grades.append(labels | grade_cache_reply(reply, expected_lane, target,
-                              cold_prefix(reply.get('cached'), target, client.backend)))
+                grades.append(labels | grade_cache_reply(reply, expected_lane, target, reply.get('cached') == 0))
                 rows.append(labels | measurement(reply))
             victim = client.chat(messages, **params)
             labels = {'target': target, 'rep': rep, 'phase': 'victim_after_pressure'}
@@ -619,6 +604,7 @@ def cache(client, args, pool, work):
             pressure_events = [counters[name] for name in ('flare_snapshot_evictions_total', 'flare_preemptions_total')
                                if name in counters]
             pressure_rows.append({'target': target, 'rep': rep, 'clients': len(pressure),
+                                  'victim_phase': victim_phase,
                                   'prompt_tokens_submitted': sum(reply['prompt'] for reply, _, _ in results),
                                   'wall_s': elapsed_window(results),
                                   'victim_cached_before': baseline_cached, 'victim_cached_after': victim_cached,
@@ -626,7 +612,12 @@ def cache(client, args, pool, work):
                                   'eviction_or_preemption_observed': any(pressure_events) if pressure_events else None,
                                   'pressure_prometheus_delta': delta,
                                   'replay_prometheus_delta': counter_delta(after, scrape(client))})
-    return {'requests': rows, 'summary': request_summary(rows), 'pressure': pressure_rows, 'disk_restores': restores}, {
+    phases = {}
+    for row in rows:
+        phases.setdefault((row['target'], row['phase']), []).append(row)
+    summaries = [{'target': size, 'phase': phase, 'summary': request_summary(samples)}
+                 for (size, phase), samples in phases.items()]
+    return {'requests': rows, 'phases': summaries, 'pressure': pressure_rows, 'disk_restores': restores}, {
         'private_isolation_exercised': client.backend == 'hyperflare' and args.cache_phase == 'exercise',
         'cases': grades, 'all_cases_pass': all(row['exact_recall'] and row['cached_count_pass']
                                              and row['exact_prompt_count'] for row in grades),
@@ -634,24 +625,34 @@ def cache(client, args, pool, work):
 
 
 def reasoning(client, args, pool):
-    rows, grades, budgets = [], [], {}
+    rows, grades, budgets, scores = [], [], {}, {}
+    observe = {'return_token_ids': True} if args.backend == 'hyperflare' else {}
     for effort in (args.effort,) if args.effort else EFFORTS:
         budget = args.tokens or REASONING_TOKENS[effort]
         budgets[effort] = budget
+        elapsed = 0
+        correct = 0
         for rep in range(args.reps):
             for offset in range(0, len(REASONING_TASKS), args.clients):
                 cases = REASONING_TASKS[offset:offset + args.clients]
-                jobs = [(user(prompt), dict(effort=effort, max_tokens=budget, seed=args.seed + offset + i,
-                                            cache_salt=uuid4().hex, **chat_options(args)))
+                base = args.seed + rep * len(REASONING_TASKS) + offset
+                jobs = [(user(prompt), dict(effort=effort, max_tokens=budget, seed=base + i,
+                                            cache_salt=uuid4().hex, **observe, **chat_options(args)))
                         for i, (_, prompt, _) in enumerate(cases)]
-                for (name, _, expected), (reply, _, _) in zip(cases, burst(client, pool, jobs), strict=True):
+                results = burst(client, pool, jobs)
+                elapsed += elapsed_window(results)
+                for (name, _, expected), (reply, _, _) in zip(cases, results, strict=True):
                     labels = {'effort': effort, 'rep': rep + 1, 'case': name}
-                    rows.append(labels | measurement(reply))
-                    grades.append(labels | {'correct': reply['finish'] == 'stop' and reply['content'].strip() == expected})
+                    visible = client.visible_tokens(reply['content'])
+                    rows.append(labels | measurement(reply) | {'visible_tokens': visible})
+                    passed = reply['finish'] == 'stop' and reply['content'].strip() == expected
+                    grades.append(labels | {'correct': passed})
+                    correct += passed
+        scores[effort] = {'correct': correct, 'total': len(REASONING_TASKS) * args.reps,
+                          'correct_per_minute': ratio(60 * correct, elapsed)}
     return {'requests': rows, 'efforts': {effort: {'max_tokens': budget} |
             request_summary([row for row in rows if row['effort'] == effort]) for effort, budget in budgets.items()}}, {
-        'cases': grades, 'scores': {effort: {'correct': sum(row['correct'] for row in grades if row['effort'] == effort),
-                                            'total': sum(row['effort'] == effort for row in grades)} for effort in budgets},
+        'cases': grades, 'scores': scores,
     }
 
 
@@ -687,10 +688,8 @@ def run(args):
         if args.cache_phase == 'restore':
             checks['disk_restore_observed'] = all((case['nvme_restores'] or 0) > 0
                                                   for case in performance['disk_restores'])
-    elif args.mode == 'prefill':
+    elif args.mode in ('prefill', 'decode'):
         checks.update(grading)
-    elif args.mode == 'decode':
-        checks['full_token_budget'] = grading['full_token_budget']
     # Reasoning scores are comparative data, not an unconditional perfect-score gate.
     fields = [field for _, field in GPU_FIELDS] + ['mem_available_kib']
     hardware_summary = {}
@@ -705,7 +704,8 @@ def run(args):
     else:
         max_tokens = args.tokens or (128 if args.mode == 'prefill' else 512)
     return {'schema': 1, 'benchmark': args.mode, 'backend': args.backend, 'model': client.model,
-            'requested_profile': os.getenv('FLARE_PROFILE') or None,
+            'requested_profile': (os.getenv('FLARE_PROFILE') or None) if args.backend == 'hyperflare' else None,
+            'effective_sampling': chat_options(args) if checks.get('unclamped_measurement') else None,
             'settings': {'clients': args.clients, 'lanes': args.lanes, 'reps': args.reps, 'tokens_override': args.tokens,
                          'max_tokens': max_tokens, 'seed': args.seed,
                          'effort': 'all' if args.mode == 'reasoning' and not args.effort

@@ -6,6 +6,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 
 from checkpoint import MODEL_ID
@@ -58,7 +59,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(404)
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if (body.get("model") != model or body.get("reasoning_effort") != "low"
-                or "chat_template_kwargs" in body or "Authorization" in self.headers
+                or "temperature" in body or "chat_template_kwargs" in body or "Authorization" in self.headers
                 or not any(m.get("role") == "user" and m.get("content")
                            for m in body.get("messages", []))):
             return self.send_error(400, "expected an anonymous chat with low reasoning")
@@ -123,6 +124,16 @@ class ServiceTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_checkpoint_work_is_load_time_only_and_changing_it_requires_restart(self):
+        for percent in ('0', '20', '100'):
+            pid = self.start('restart', PREFIX_CACHE_WORK_PERCENT=percent)
+            command = json.loads((self.state / 'service.json').read_text())['command']
+            self.assertNotIn('--scheduler-checkpoint-extra-work-fraction', command)
+            config = tomllib.loads(Path(command[command.index('--config') + 1]).read_text())
+            self.assertEqual(config['server']['scheduler_checkpoint_extra_work_fraction'], int(percent) / 100)
+            self.assertNotIn('server', tomllib.loads((self.state / 'glimmer.toml').read_text()))
+            self.assertIn('different serving settings', self.launch('start').stderr)
+            self.assertEqual(self.start(PREFIX_CACHE_WORK_PERCENT=percent), pid)
     def test_reuses_and_protects_running_service(self):
         pid = self.start()
         self.assertEqual(self.start(), pid)
@@ -141,6 +152,86 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         with self.assertRaises(ConnectionRefusedError):
             self.health()
+
+    def test_wrong_verification_rows_cannot_displace_live_server(self):
+        from prepare import marker
+        from profiles import PROFILES
+
+        pid = self.start()
+        core = self.core('mislabeled')
+        report = json.loads(core.read_text())
+        report['model']['prefill_chunk_size'] = 2048
+        report['speculation'] = {'fixed_width': 16, 'token_capacity': 16, 'widths': [1, 16]}
+        core.write_text(json.dumps(report))
+        marker(self.state, PROFILES['fixed32']).write_text(str(core))
+        result = self.launch('start', 'restart', '--profile', 'balanced', FLARE_CORE='')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('signed graph settings', result.stderr)
+        self.assertEqual(self.start(), pid)
+
+    def test_matrix_does_not_replace_a_running_service(self):
+        pid = self.start()
+        result = self.launch('scripts/benchmark-matrix', '--profiles', 'control', '--output', str(self.tmp / 'bench'),
+                             FLARE_CORE='')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('already running', result.stderr)
+        self.assertEqual(self.start(), pid)
+
+    def test_comparison_cannot_compete_with_managed_service(self):
+        pid = self.start()
+        result = self.launch('scripts/sglang', '--profile', 'c4')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('already running', result.stderr)
+        self.assertEqual(self.start(), pid)
+
+    def test_matrix_releases_listener_on_interrupted_measurement(self):
+        from matrix import session
+        import service
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, self.env | {'DRY_RUN': '0'}):
+            plan = service.options('start', [])
+            with service.locked_state(self.state) as lock:
+                with self.assertRaises(KeyboardInterrupt):
+                    with session(plan, self.state, lock):
+                        self.health()
+                        raise KeyboardInterrupt
+        self.assertFalse((self.state / 'service.json').exists())
+        with self.assertRaises(ConnectionRefusedError):
+            self.health()
+
+    def test_matrix_keeps_failed_workload_when_next_profile_cannot_launch(self):
+        from prepare import marker
+        from profiles import PROFILES
+
+        core = self.core('control')
+        report = json.loads(core.read_text())
+        report['model']['prefill_chunk_size'] = 2048
+        report['speculation'] = {'fixed_width': 16, 'token_capacity': 16}
+        core.write_text(json.dumps(report))
+        marker(self.state, PROFILES['control']).write_text(str(core))
+        output = self.tmp / 'study'
+        # The fixture doesn't advertise a sampling policy, so decode cannot write a receipt.
+        result = self.launch('scripts/benchmark-matrix', '--profiles', 'control,fixed32', '--clients', '1',
+                             '--output', str(output), FLARE_CORE='', PREFIX_CACHE_DISK_GIB='1', STOP_TIMEOUT='8')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('no prepared core', result.stderr)
+        study = json.loads((output / 'index.json').read_text())
+        self.assertFalse(study['complete'])
+        row, = study['results']
+        self.assertEqual((row['profile'], row['workload'], row['receipt']), ('control', 'decode-c1', None))
+        self.assertNotEqual(row['status'], 0)
+        self.assertFalse((self.state / 'prefix-cache').exists())
+        self.assertFalse(list(self.state.glob('matrix-cache-*')))
+        self.assertFalse((self.state / 'service.json').exists())
+        with self.assertRaises(ConnectionRefusedError):
+            self.health()
+    def test_prefix_cache_directory_must_be_private(self):
+        (self.state / 'prefix-cache').symlink_to(self.tmp)
+        result = self.launch('start', PREFIX_CACHE_DISK_GIB='1', STOP_TIMEOUT='10')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('prefix-cache directory', result.stderr)
+        self.assertFalse((self.state / 'service.json').exists())
 
     def test_reasoning_alone_does_not_report_ready(self):
         (self.tmp / "reasoning-only").touch()

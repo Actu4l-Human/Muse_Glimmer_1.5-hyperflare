@@ -82,6 +82,17 @@ class ClientTests(unittest.TestCase):
         self.assertNotIn('Public reply', str(safe_row(reply)))
         self.assertNotIn('private', str(safe_row(reply)))
 
+    def test_hidden_token_frames_do_not_move_text_boundaries(self):
+        first = {'choices': [{'index': 0, 'token_ids': [34]}]}
+        last = {'choices': [{'index': 0, 'token_ids': [56]}]}
+        self.replies(model_card(), sse(first, frame({'reasoning_content': 'wait'}),
+                                      frame({'content': '1'}), last, frame({}, 'stop'), usage()))
+        with patch('client.time.perf_counter', side_effect=range(8)):
+            result = safe_row(Client().chat([], return_token_ids=True))
+        self.assertEqual((result['token_first_s'], result['token_last_s']), (1, 4))
+        self.assertEqual((result['first_s'], result['visible_s'], result['last_s']), (2, 3, 3))
+        self.assertNotIn('token_ids', result)
+
     def test_hyperflare_native_timings_without_drafts_mean_zero_speculation(self):
         final = usage() | {'timings': {'prompt_ms': 100, 'predicted_n': 13, 'predicted_ms': 75}}
         self.replies(model_card(), sse(frame({'content': 'Done'}, 'stop'), final))
@@ -119,14 +130,22 @@ class ClientTests(unittest.TestCase):
         self.assertEqual((method, path, json.loads(body)), ('POST', '/tokenize', {
             'messages': messages, 'model': 'muse-alias', 'reasoning_effort': 'medium'}))
 
-    def test_sglang_uses_template_effort_no_key_or_salt_and_actual_drafts(self):
+    def test_visible_token_count_excludes_template_and_control_tokens(self):
+        self.replies({'count': 2})
+        client = Client()
+        self.assertEqual(client.visible_tokens(''), 0)
+        self.assertEqual(client.visible_tokens('short answer'), 2)
+        self.assertEqual(json.loads(self.connection.request.call_args.args[2]), {
+            'model': 'muse-alias', 'prompt': 'short answer', 'add_special_tokens': False})
+
+    def test_sglang_uses_template_effort_salt_and_actual_drafts_without_key(self):
         final = {'usage': {'prompt_tokens': 700, 'completion_tokens': 30},
                  'sglext': {'spec_tokens_details': {'spec_num_proposed_drafts': 12,
                             'spec_num_correct_drafts': 7, 'spec_verify_ct': 4}}}
         self.replies({'count': 700}, sse(frame({'content': 'Yes'}, 'stop'), final))
         client = Client(7777, backend='sglang')
         self.assertEqual(client.count([], effort='high'), 700)
-        reply = client.chat([], effort='high', cache_salt='not transmitted', temperature=.8, ignore_eos=True)
+        reply = client.chat([], effort='high', cache_salt='isolated', temperature=.8, ignore_eos=True)
         method, path, body, headers = self.connection.request.call_args.args
         body = json.loads(body)
         self.assertEqual((method, path, body['temperature']), ('POST', CHAT, .8))
@@ -135,7 +154,7 @@ class ClientTests(unittest.TestCase):
                          body['chat_template_kwargs'])
         self.assertEqual(self.connection.request.call_args_list[0].args[1], '/v1/tokenize')
         self.assertNotIn('Authorization', headers)
-        self.assertNotIn('cache_salt', body)
+        self.assertEqual(body['cache_salt'], 'isolated')
         self.assertNotIn('reasoning_effort', body)
         self.key.assert_not_called()
         self.assertEqual((reply['draft'], reply['accepted'], reply['verify_rounds']), (12, 7, 4))
