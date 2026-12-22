@@ -34,7 +34,7 @@ class Profile:
 
     @property
     def extra_widths(self):
-        return self.experiment in ('verify', 'tree-verify', 'tree-context', 'mlp-pipeline')
+        return self.experiment in ('verify', 'tree-verify', 'tree-context', 'mlp-pipeline', 'scale-layout')
 
     def flags(self):
         args = ['--gpus', '0', '--compile-workers', '2', '--max-concurrency', str(self.slots),
@@ -52,6 +52,9 @@ class Profile:
         return args
 
     def exporter(self):
+        if self.experiment == 'scale-layout':
+            import layout_export
+            return layout_export
         if self.experiment in verification.PROFILES:
             return verification
         if self.experiment in branches.PROFILES:
@@ -82,6 +85,7 @@ PROFILES = {
     'control': CONTROL,
     'adaptive': Profile(adaptive=True),
     'verify': Profile(experiment='verify'),
+    'scale-layout': Profile(experiment='scale-layout'),
     'dynamic': Profile(experiment='verify', adaptive=True),
     'hidden': Profile(experiment='hidden'),
     'fixed32': Profile(rows=32),

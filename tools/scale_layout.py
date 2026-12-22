@@ -57,6 +57,7 @@ def _compiler(text):
     # consumes identical packed activation bytes. Keep SFA indexed by absolute
     # K512 rather than by the AB ring slot and load it once before warp dispatch.
     # SFB, A/B TMA traffic, transaction accounting and MMA arithmetic are unchanged.
+    # The fixed cache leaves room for four AB stages on gate/up but only three on down.
     for old, new in (
         ('class GlimmerK512DenseGemmKernel:', _gather_source() + f'class {KERNEL}:'),
         ('self._compact_scale_layouts(1, self.tile_shape_mnk[1], self.tile_shape_mnk[2] // 64)',
@@ -273,6 +274,24 @@ def _prepare(weight, source, *, fuse):
     return calls
 
 
+def _stage_budget(shape):
+    """Model the pinned M16 stage policy, not a runtime pipeline counter."""
+    import cutlass.utils as utils
+
+    config = gb10.config(shape, gb10.OCCUPANCY[shape])
+    m, n, k = config['tile_m'], config['tile_n'], config['tile_k']
+    # Full BF16 epilogue: a half tile is smaller than the M16 MMA atom.
+    capacity = utils.get_smem_capacity_in_bytes('sm_120')
+    usable = capacity // config['target_occupancy'] - 1024 - 1024 - 2 * m * n
+    data = (m + n) * k // 2
+    sfa, sfb = m * k // 16, n * k // 16
+    cache = m * shape[0] // 16
+    return dict(usable_bytes=usable, candidate_cache_bytes=cache, estimated_ab_stages={
+        'control': min(4, usable // (data + sfa + sfb)),
+        'candidate': min(4, (usable - cache) // (data + sfb)),
+    })
+
+
 def _race(load, layer_count, shape, device, l2_bytes, seed, trials, *, fuse):
     import torch
 
@@ -300,7 +319,8 @@ def _race(load, layer_count, shape, device, l2_bytes, seed, trials, *, fuse):
     print(f'M{ROWS} K={k} N={n} rotating {count} layers: {old:.2f} -> {new:.2f} us/projection; bitwise={passed}',
           flush=True)
     return dict(passed=passed, k=k, n=n, layers=list(range(count)), packed_weight_bytes=count * packed_bytes,
-                fused_swiglu=fuse, precision=precision, latency=latency, median_change_pct=100 * (new / old - 1),
+                fused_swiglu=fuse, stage_budget=_stage_budget(shape), precision=precision,
+                latency=latency, median_change_pct=100 * (new / old - 1),
                 dispatch={name: [call[2] for call in execution[1]] for name, execution in executions.items()})
 
 

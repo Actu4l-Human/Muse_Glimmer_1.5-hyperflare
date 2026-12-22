@@ -281,29 +281,83 @@ def grade(task, reply, offered):
 
 
 ARMS = ('full', 'shortlist')
+SEARCH = _tool('search_tools', 'Search the authorized catalog for tools to perform a task. Use at most once: '
+               'describe all required operations in one short query. Use only when a tool is needed. '
+               'This search does not perform any action.',
+               query='string')
 SAMPLING = {'temperature': 1.0, 'top_p': 0.95, 'top_k': 64}
 METRICS = ('tools_offered', 'prompt', 'cached', 'uncached', 'n', 'rank_s', 'request_s', 'wall_s', 'first_s',
            'tool_s', 'end_to_end_s', 'server_prefill_s', 'server_decode_s')
+
+
+def _search_query(reply):
+    from qualify import answer_object
+
+    calls = reply['tool_calls']
+    if reply['finish'] != 'tool_calls' or len(calls) != 1:
+        return None
+    call = calls[0]
+    fn = call['function']
+    if fn['name'] != SEARCH['function']['name'] or not call['id'].strip():
+        return None
+    args = answer_object(fn['arguments'])
+    if set(args) == {'query'} and isinstance(args['query'], str) and args['query'].strip():
+        return args['query']
+    return None
 
 
 def _pair(client, ranker, args, task, seed, order):
     from client import ClientError, safe_row
 
     rows = {}
-    messages = [{'role': 'user', 'content': task.prompt}]
     required = {name for name, _ in task.calls}
+    # Same relative order for every shared definition; an unpruned pair
+    # should have identical model inputs except for cache isolation.
+    shuffled = list(CATALOG)
+    random.Random(seed).shuffle(shuffled)
+    positions = {tool['function']['name']: i for i, tool in enumerate(shuffled)}
     for arm in order:
-        salt = uuid4().hex
-        tool_order = random.Random(f'{seed}/{arm}')
+        messages = [{'role': 'user', 'content': task.prompt}]
+        attempts = 0
+        rank_s = request_s = 0.
+        search = None
+
+        def ask(tools, *, parallel=True):
+            nonlocal attempts, request_s
+            attempts += 1
+            before = time.perf_counter()
+            try:
+                return client.chat(messages, tools=tools, tool_choice='auto', parallel_tool_calls=parallel,
+                                   cache_salt=uuid4().hex, seed=seed, max_tokens=args.tokens,
+                                   effort=args.effort, **SAMPLING)
+            finally:
+                request_s += time.perf_counter() - before
+
         start = time.perf_counter()
-        selection = ranker.select(task.prompt, limit=args.limit) if arm == 'shortlist' else Selection(CATALOG, 'full')
-        ranked = time.perf_counter()
-        tools = list(selection.tools)
-        tool_order.shuffle(tools)
-        request = time.perf_counter()
+        tools, reason = shuffled, 'full'
         try:
-            reply = client.chat(messages, tools=tools, tool_choice='auto', parallel_tool_calls=True,
-                                cache_salt=salt, seed=seed, max_tokens=args.tokens, effort=args.effort, **SAMPLING)
+            query = task.prompt if arm == 'shortlist' else None
+            if arm == 'deferred':
+                tools, reason = [SEARCH], 'discovery_only'
+                reply = ask(tools, parallel=False)
+                query = _search_query(reply)
+                if query is not None:
+                    search = safe_row(reply)
+            if query is not None:
+                before = time.perf_counter()
+                selection = ranker.select(query, limit=args.limit)
+                rank_s = time.perf_counter() - before
+                reason = selection.reason
+                tools = sorted(selection.tools, key=lambda tool: positions[tool['function']['name']])
+                if search is not None:
+                    # Resolve one read-only catalog lookup locally. No business
+                    # function is executed, even if the model asks for one.
+                    messages = [*messages, {'role': 'assistant', 'content': reply['content'],
+                                            'tool_calls': reply['tool_calls']},
+                                {'role': 'tool', 'tool_call_id': reply['tool_calls'][0]['id'],
+                                 'content': json.dumps([t['function']['name'] for t in tools])}]
+            if arm != 'deferred' or search is not None:
+                reply = ask(tools)
         except ClientError as exc:
             end = time.perf_counter()
             status = re.fullmatch(r'/v1/chat/completions: HTTP ([1-5][0-9]{2})', str(exc))
@@ -313,15 +367,24 @@ def _pair(client, ranker, args, task, seed, order):
         else:
             end = time.perf_counter()
             telemetry = safe_row(reply)
+            if search is not None:
+                # Task totals include the lookup turn. Preserve per-turn telemetry
+                # separately rather than adding first-token or tool timestamps.
+                totals = ('prompt', 'cached', 'n', 'wall_s', 'server_prefill_s', 'server_decode_s')
+                final = telemetry
+                telemetry = {'final': final, 'finish': final['finish']}
+                for key in totals:
+                    if search.get(key) is not None and final.get(key) is not None:
+                        telemetry[key] = search[key] + final[key]
             if telemetry.get('cached') is not None:
                 telemetry['uncached'] = telemetry['prompt'] - telemetry['cached']
             result = grade(task, reply, tools)
         retained = sum(tool['function']['name'] in required for tool in tools)
         rows[arm] = telemetry | {
-            'selection': selection.reason, 'tools_offered': len(tools),
+            'selection': reason, 'tools_offered': len(tools), 'search': search,
             'expected_tools': len(required), 'retained_tools': retained, 'missed_tools': len(required) - retained,
-            'rank_s': ranked - start if arm == 'shortlist' else 0.0, 'request_s': end - request,
-            'end_to_end_s': end - start, 'attempts': 1, 'retries': 0, 'grade': result,
+            'rank_s': rank_s, 'request_s': request_s, 'end_to_end_s': end - start,
+            'attempts': attempts, 'retries': 0, 'grade': result,
         }
     return {'case': task.label, 'seed': seed, 'order': order, **rows}
 
@@ -330,7 +393,7 @@ def _summarize(pairs):
     from benchmark import summary
 
     arms = {}
-    for arm in ARMS:
+    for arm in (*ARMS, 'deferred') if 'deferred' in pairs[0] else ARMS:
         rows = [pair[arm] for pair in pairs]
         completed = [row for row in rows if 'request_error' not in row]
         expected = sum(row['expected_tools'] for row in rows)
@@ -339,7 +402,12 @@ def _summarize(pairs):
                         for row in completed)
         success = sum(row['grade']['success'] for row in rows)
         no_tool = [row for row in rows if not row['expected_tools']]
-        arms[arm] = {'requests': len(rows), 'request_errors': len(rows) - len(completed),
+        # Per-request timestamps have no common origin across discovery and
+        # final turns. Keep them in the receipt, not a one-turn-only summary.
+        metrics = [k for k in METRICS if k not in ('first_s', 'tool_s')] if arm == 'deferred' else METRICS
+        arms[arm] = {'tasks': len(rows), 'requests': sum(row['attempts'] for row in rows),
+                     'search_turns': sum(row['search'] is not None for row in rows),
+                     'request_errors': len(rows) - len(completed),
                      'task_successes': success, 'task_success_rate': success / len(rows),
                      'no_tool_tasks': len(no_tool), 'no_tool_successes': sum(row['grade']['success'] for row in no_tool),
                      'calls': {key: sum(row['grade'].get(key, 0) for row in rows) for key in
@@ -350,7 +418,7 @@ def _summarize(pairs):
                      'tool_recall': retained / expected if expected else None,
                      'selection': dict(Counter(row['selection'] for row in rows)),
                      'cache': {key: cache[key] for key in ('cold', 'hit', 'unknown')},
-                     'metrics': {key: summary(row.get(key) for row in completed) for key in METRICS}}
+                     'metrics': {key: summary(row.get(key) for row in completed) for key in metrics}}
     comparable = [pair for pair in pairs if all('request_error' not in pair[arm] for arm in ARMS)]
     cold = [pair for pair in comparable if all(pair[arm].get('cached') == 0 for arm in ARMS)]
     exact_cold = [pair for pair in cold if all(pair[arm]['grade']['success'] for arm in ARMS)]
@@ -375,7 +443,8 @@ def run(client, args):
     ranker = ToolShortlist(CATALOG)
     index_s = time.perf_counter() - start
     rng = random.Random(args.seed)
-    warmup = (_pair(client, ranker, args, TASKS[0], args.seed + args.reps * len(TASKS), ARMS)
+    arms = (*ARMS, 'deferred') if args.deferred else ARMS
+    warmup = (_pair(client, ranker, args, TASKS[0], args.seed + args.reps * len(TASKS), arms)
               if args.warmup else None)
     pairs = []
     for rep in range(args.reps):
@@ -383,6 +452,9 @@ def run(client, args):
         rng.shuffle(tasks)
         for index, task in tasks:
             order = ARMS if (rep + index) % 2 == 0 else ARMS[::-1]
+            if args.deferred:
+                pos = (rep + index) % 3
+                order = (*order[:pos], 'deferred', *order[pos:])
             seed = args.seed + rep * len(TASKS) + index
             pairs.append(_pair(client, ranker, args, task, seed, order) | {'rep': rep + 1})
     return {'schema': 'glimmer-tool-shortlist-v1',
@@ -390,7 +462,8 @@ def run(client, args):
                          'tasks_per_rep': len(TASKS), 'reps': args.reps, 'seed': args.seed,
                          'shortlist_limit': args.limit, 'max_tokens': args.tokens, 'effort': args.effort,
                          'sampling': SAMPLING.copy(), 'tool_choice': 'auto', 'parallel_tool_calls': True,
-                         'cache': 'fresh salt per request'},
+                         'discovery_parallel_tool_calls': False if args.deferred else None,
+                         'arms': arms, 'cache': 'fresh salt per request'},
             'index_build_s': index_s, 'excluded_warmup': warmup, 'pairs': pairs, 'summary': _summarize(pairs)}
 
 
@@ -405,6 +478,7 @@ def options(argv=None):
     parser.add_argument('--tokens', type=int, default=512, help='completion limit (default: 512)')
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--effort', choices=EFFORTS, default='low')
+    parser.add_argument('--deferred', action='store_true', help='also offer model-initiated catalog search first')
     parser.add_argument('--no-warmup', action='store_false', dest='warmup', help='skip the excluded warmup pair')
     args = parser.parse_args(argv)
     if args.port is not None and not 1 <= args.port <= 65535:

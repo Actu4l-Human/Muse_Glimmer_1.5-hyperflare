@@ -8,7 +8,8 @@ from types import SimpleNamespace
 import unittest
 
 from attention_replay import (
-    _HYPOTHESES, _NATIVE_SHAPED, _NORMALIZE_FIRST, _delta, _evaluate, _layer_zero_candidate, _visible,
+    _HYPOTHESES, _K16_STACK, _NATIVE_SHAPED, _NORMALIZE_FIRST, _candidate_attention, _delta, _evaluate, _k16_dot,
+    _stage_deltas, _visible,
 )
 from position_study import _Rows, _reference_taps_and_norms
 
@@ -55,6 +56,39 @@ class AttentionMathTests(unittest.TestCase):
         self.assertEqual(native_shaped[0, 1, 0].item(), 0.34765625)
         self.assertEqual(eager_order[0, 1, 0].item(), 0.349609375)
 
+    def test_neighbor_deltas_compare_only_like_quantities(self):
+        q, k, v = _rounding_case()
+        mask = _visible(2, None, q.device)
+        for name, excluded in (
+            ('exp2_scale_first', {'score_before_max_shift'}),
+            ('natural_exp_scale_first_normalized', {'score_before_max_shift'}),
+            ('exp2_normalize_before_bf16', {'pv_operand', 'pv_accumulator'}),
+            ('fp32_exp_for_pv', set()),
+        ):
+            with self.subTest(mode=name):
+                model, neighbor_name = _HYPOTHESES[name]
+                neighbor = _HYPOTHESES[neighbor_name][0]
+                stages = [_evaluate(q, k, v, mask, 0.5, m)[1] for m in (model, neighbor)]
+                result = _stage_deltas(*stages, model, neighbor)
+                self.assertEqual({k for k, row in result.items() if 'not_compared' in row}, excluded)
+                self.assertEqual(result['qk_dot']['different_values'], 0)
+                if name == 'fp32_exp_for_pv':
+                    self.assertGreater(result['pv_operand']['different_values'], 0)
+
+    def test_k16_truncates_before_cancellation_and_carries_rounded_value(self):
+        import torch
+
+        # The first row loses an unalignable term. The second would round up
+        # to 1 + 2^-23 under nearest-even before cancelling with the next tile.
+        x = torch.zeros((2, 17))
+        x[0, :3] = torch.tensor([1., 2.**-26, -1.])
+        x[1, 0], x[1, 1], x[1, 16] = 1., 3 * 2.**-25, -1.
+        terms = torch.stack((x, -x))
+        self.assertTrue(terms.double().sum(-1).ne(0).all())
+        self.assertTrue(_k16_dot(terms, torch.ones(17)).eq(0).all())
+        x[0, 1] = 2.**-25
+        self.assertEqual(_k16_dot(x, torch.ones(17))[0].item(), 2.**-25)
+
     def test_pv_accumulation_precision_changes_a_cancelling_sum(self):
         import torch
 
@@ -88,13 +122,31 @@ class AttentionMathTests(unittest.TestCase):
         layer0 = SimpleNamespace(training=False, num_key_value_groups=1, layer_idx=0)
         layer1 = SimpleNamespace(training=False, num_key_value_groups=1, layer_idx=1)
         original = impl.eager_attention_forward(layer0, *args)[0]
-        with _layer_zero_candidate():
+        with _candidate_attention():
             changed = impl.eager_attention_forward(layer0, *args)[0]
             unmodified = impl.eager_attention_forward(layer1, *args)[0]
+        for model in (_NATIVE_SHAPED, _K16_STACK):
+            with _candidate_attention(model, all_layers=True):
+                stacked = impl.eager_attention_forward(layer1, *args)[0]
+            torch.testing.assert_close(stacked, changed, rtol=0, atol=0)
         self.assertEqual(original[0, 1, 0, 0].item(), 0.349609375)
         self.assertEqual(changed[0, 1, 0, 0].item(), 0.34765625)
         torch.testing.assert_close(unmodified, original, rtol=0, atol=0)
         torch.testing.assert_close(impl.eager_attention_forward(layer0, *args)[0], original, rtol=0, atol=0)
+
+    @unittest.skipUnless(find_spec('transformers'), 'requires pinned CPU Transformers')
+    def test_all_layer_controls_separate_dot_arithmetic_at_later_layers(self):
+        import torch
+        from transformers.models.muse_glimmer import modeling_muse_glimmer as impl
+
+        q = torch.zeros((1, 1, 3, 1), dtype=torch.bfloat16)
+        v = torch.tensor([[[[2.**24], [1.], [-2.**24]]]], dtype=q.dtype)
+        mask = torch.zeros((1, 1, 3, 3), dtype=q.dtype).masked_fill(~_visible(3, None, q.device), -torch.inf)
+        layer = SimpleNamespace(training=False, num_key_value_groups=1, layer_idx=1)
+        for model, expected in ((_NATIVE_SHAPED, 0.), (_K16_STACK, 0.333984375)):
+            with _candidate_attention(model, all_layers=True):
+                output = impl.eager_attention_forward(layer, q, q, v, mask, 1.)[0]
+            self.assertEqual(output[0, 2, 0, 0].item(), expected)
 
     @unittest.skipUnless(find_spec('transformers'), 'requires pinned CPU Transformers')
     def test_traced_decoder_propagates_change_after_qkv_not_before(self):
@@ -112,7 +164,7 @@ class AttentionMathTests(unittest.TestCase):
         def run(candidate):
             tape = _Rows(3)
             with (torch.no_grad(), torch.random.fork_rng(devices=[]),
-                  _layer_zero_candidate() if candidate else nullcontext(), _reference_taps_and_norms(tape)):
+                  _candidate_attention() if candidate else nullcontext(), _reference_taps_and_norms(tape)):
                 torch.random.default_generator.manual_seed(17)
                 hidden = impl.MuseGlimmerRMSNorm(eps=config.rms_norm_eps, with_scale=False)(embeddings)
                 mask = create_causal_mask(config=config, inputs_embeds=hidden, attention_mask=None,

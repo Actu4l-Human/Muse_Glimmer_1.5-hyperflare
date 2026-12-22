@@ -104,6 +104,7 @@ def container_args(args, name, owner, mounts):
         '--tp-size', '1', '--context-length', str(args.context), '--max-running-requests',
         str(PROFILES[args.profile]), '--mem-fraction-static', MEM_FRACTION,
         '--disable-multimodal', '--kv-cache-dtype', 'bf16', '--attention-backend', 'flashinfer',
+        '--fp4-gemm-backend', args.fp4_gemm_backend,
         '--reasoning-parser', 'muse', '--tool-call-parser', 'muse', '--enable-metrics', '--enable-cache-report',
         '--speculative-algorithm', 'DFLASH', '--speculative-draft-model-path', '/models/draft',
         '--speculative-draft-model-quantization', 'modelopt_fp4',
@@ -226,7 +227,8 @@ def run_server(options, args, mounts):
         process = subprocess.Popen([*options, 'container', 'start', '--attach', container_id],
                                    env=DOCKER_ENV, start_new_session=True, stdin=subprocess.DEVNULL)
         wait_ready(process, args)
-        print(f'SGLang ready: http://127.0.0.1:{args.port}/v1  model={args.model}  profile={args.profile}', flush=True)
+        print(f'SGLang ready: http://127.0.0.1:{args.port}/v1  model={args.model}  profile={args.profile}  '
+              f'fp4_gemm_request={args.fp4_gemm_backend}', flush=True)
         return process.wait()
     except KeyboardInterrupt:
         return 128 + (pending_signal or signal.SIGINT)
@@ -263,6 +265,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--profile', choices=PROFILES, type=str.lower, default='c8',
                         help='maximum running requests (default: c8)')
+    parser.add_argument('--fp4-gemm-backend', choices=('auto', 'marlin', 'flashinfer_cutlass'), default='auto',
+                        help='server-wide NVFP4 GEMM; Marlin uses 16-bit activations, CUTLASS can quantize them. '
+                             'Auto preserves the image’s Glimmer-specific selection')
     parser.add_argument('--context', type=bounded_int(1, MAX_CONTEXT), default=MAX_CONTEXT)
     parser.add_argument('--port', type=bounded_int(1, 65535), default=os.getenv('PORT') or '8888')
     parser.add_argument('--wait-timeout', type=bounded_int(1, 1800), default=360, metavar='SECONDS')

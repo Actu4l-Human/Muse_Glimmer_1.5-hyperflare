@@ -16,6 +16,76 @@ The [matched single-user comparison](#signed-single-user-comparison) found no re
 - The [whole-box agent test](https://forums.developer.nvidia.com/t/392949) reports 10.9% fewer prompt tokens and 53 → 20 tool-search trips over **36 tasks**. The 8,454 calls belong to separate decision-model tests. Shortlisting is relevant to clients with many deferred tools, not to the speed of a Glimmer verification round. Measure total task time, success and missed tools before adding another resident model. Keep permissions independent of retrieval scores.
 - The [NemoChonk production report](https://forums.developer.nvidia.com/t/392992) separates cold prefill, long-context decode, aggregate capacity and per-stream speed. Its 550 tok/s at 96 streams is not a single-user rate, and its vLLM KV budget and Podman/systemd deployment are for a different model. No second model, daemon or network listener is needed to run the offline diagnostics.
 
+## Expanded GB10 experiments
+
+**The largest end-to-end saving came from [shortlisting tools](#agent-tool-selection), not changing a GPU kernel.** The [scale cache](#m16-activation-scale-cache) and [native switch](#switching-between-native-and-tree-attention) did not beat their comparators. [CUTLASS](#sglang-fp4-backends) improved SGLang cold latency but missed one answer. The new [attention replay](#multi-token-attention-arithmetic) reproduced layer zero, not the entire decoder.
+
+### Twelve-prompt fixed replay
+
+The [extended corpus](README.md#fixed-trajectory-and-context-experiments) kept the original four jobs and added four more code/prose jobs and four reasoning/extraction jobs. Input lengths were 187–211 tokens, seeds 9187–9194 and 16600–16603, with a 64-token stopping threshold. All four runs used **one** trajectory: 117 complete rounds, 778 committed rows, all **1,872** candidate rows checked against natural control logits. Each run included an untimed comparison and three timed passes (351 CUDA intervals). Times are target metadata, forward and KV commit only, in milliseconds.
+
+| Run | Median (range) | Code | Prose | Reasoning | Extraction | Exact rounds |
+|---|---:|---:|---:|---:|---:|---:|
+| Opening control | 90.02 (89.76–101.74) | 90.00 | 89.97 | 89.95 | 90.11 | 117/117 |
+| `verify` | 81.68 (81.27–91.70) | 81.63 | 81.78 | 81.65 | 81.76 | 117/117 |
+| Closing control | 90.06 (89.71–101.09) | 90.15 | 90.02 | 90.08 | 90.02 | 117/117 |
+| `scale-layout` (later replay) | 82.46 (81.99–93.44) | 82.44 | 82.48 | 82.31 | 82.60 | 117/117 |
+
+`verify` beat both controls on **12/12 prompt medians** and cut pooled median target time by 9.27–9.31%. `scale-layout` took 0.96% longer than `verify` and lost all 12 prompt medians. No top-1 differences. This generalizes the four-prompt timing result to these inputs, not to an equivalent gain in the [signed service](#signed-single-user-comparison). It does not establish parity with Transformers.
+
+### M16 activation-scale cache
+
+`scale-layout` keeps the active activation-scale rows in shared memory for reuse across output tiles. `scripts/projections.sh --profile scale-layout --receipt work/layout.json` verified distinct dispatch and **30/30 bitwise BF16 matches**: five activation patterns on three real layers per shape. Each rotation exceeded three L2 capacities. Four warmups, then 21 shuffled CUDA-event samples per case. Times are median µs per projection (range). The stage counts come from the pinned shared-memory budget, not hardware counters. The down timing includes the cost of losing one pipeline stage.
+
+| Shape | Cache bytes per block | AB stages | `verify` | `scale-layout` |
+|---|---:|---:|---:|---:|
+| Gate/up, K6656 N39936 | 6,656 | 4 → 4 | 665.60 (660.11–723.94) | 667.65 (661.91–719.55) |
+| Fused down, K19968 N6656 | 19,968 | 4 → 3 | 338.21 (336.50–401.10) | 341.67 (339.23–359.51) |
+
+The separate signed export started from 198 tuning decisions and captured 30 graphs. Run `PREPARE=0 PARALLEL=1 scripts/benchmark-matrix.sh --profiles verify,scale-layout,verify --clients 1 --scheduler-detail --no-scheduler-cost-cache --reps 1 --modes decode --tokens 128 --seed 9187` for each combination of 128/320 tokens and seeds 9187/16600. Same [single-user workload and timing definitions](#signed-single-user-comparison), no prefix cache. All 48 measured requests reached the limit with zero cache reuse and no sampling clamps; 42 reached visible content. Both in-process `timing_refresh` events at 128/9187 were retained. Measured GPU round counts matched across all three launches for each prompt; this does not certify identical outputs.
+
+| Budget | Profile | Wall tok/s (launch range) | Server decode tok/s | GPU ms/round | Tokens/round |
+|---:|---|---:|---:|---:|---:|
+| 128 | `verify` | 42.01 (35.67–51.18) | 43.67 | 87.76 | 3.83 |
+| 128 | `scale-layout` | 41.90 (35.60–50.89) | 43.51 | 88.07 | 3.83 |
+| 320 | `verify` | 34.25 (31.54–37.50) | 34.65 | 88.40 | 3.06 |
+| 320 | `scale-layout` | 34.21 (31.48–37.46) | 34.61 | 88.49 | 3.06 |
+
+The cache won **5/16** paired requests against the mean of the surrounding `verify` times. Both profiles passed **9/9** behavioral checks at 1,024 tokens, including strict JSON and the named tool. Separate Nsight traces confirmed all 104 target MLP calls changed kernels, not the 21 draft projections. Across 18 launches of each common graph the median sum of target MLP time was 53.076 vs 53.048 ms. **No reliable service gain.**
+
+### Switching between native and tree attention
+
+The [native switch diagnostic](README.md#fixed-trajectory-and-context-experiments) runs one proposal graph followed by **one** verifier graph. Both arms pay for planning and host synchronization. The four original prompts matched their own eager traces but **failed mixed coverage** at 208 tokens: 30 reroutes and no returns from tree to native. The extended corpus repeated all four paths and added a natural return on the code job at seed 9191. No routing threshold changed.
+
+At 32 tokens, all 36 switched rounds stayed native. At 208, every arm matched its own eager full logits, emitted IDs and committed KV, with two timed passes per prompt. The switch used 360 native and 326 branched rounds and rerouted 63 times. The comparator used 672 tree rounds, 306 branched, with 54 reroutes. Median synchronized round time was **96.29 ms always-tree vs 96.21 ms switched**. The native and branched subsets within the switch took 96.04 and 96.23 ms respectively.
+
+The mixed switch emitted fewer tokens per round (3.666 vs 3.756) and lost overall: **37.75 vs 38.56 tok/s** in the offline loop. Final committed KV digests differed across modes on every prompt. These are different generations, not a fixed-work kernel comparison. The loops exclude prefill, can overrun the requested budget to finish a round and do not test a signed scheduler.
+
+### Agent tool selection
+
+The [catalog benchmark](README.md#tool-selection-for-an-agent) used the signed `control` with one client, fresh scheduler costs and no prefix cache. Eleven synthetic tasks twice, 35 authorized definitions, seed 9187, `low`, 512-token limit per call. Order rotated; all measured requests were cold, with no errors or retries. Costs include local ranking and all model turns, excluding warmup and the one-time 0.40 ms index build. No business action ran.
+
+| Method | Exact tasks | Requests | Prompt tokens | Total seconds | Median seconds/task (range) |
+|---|---:|---:|---:|---:|---:|
+| Full catalog | 19/22 | 22 | 73,805 | 66.42 | 2.93 (2.22–3.93) |
+| Local shortlist | 21/22 | 22 | 33,637 | 45.38 | 1.93 (1.37–3.50) |
+| Model-initiated lookup | 21/22 | 42 | 39,847 | 69.69 | 3.25 (0.89–4.24) |
+
+The local index retained **18/18 required tool selections**, kept near ties six times and fell back to all tools four times. It saved **54.4% of prompt tokens and 31.7% of task time** vs full. It was faster on 19/22 pairs; among the 19 pairs both got right, the median saving was 995 ms. Median ranking took 0.061 ms. Both shortlist methods chose a wrong function on one refund task even though the correct definition was available. Do not treat retrieval as permission or correct execution.
+
+In a pilot that allowed parallel discovery, 12 replies requested multiple searches and failed the one-lookup contract (10/22 exact). The measured discovery arm above asks for one combined query and disables parallel calls **only** on that turn. The final selection still supports parallel calls. Local shortlisting avoided 20 of 42 model requests vs discovery with the same exact-task count. This small synthetic catalog is not a production accuracy guarantee.
+
+### SGLang FP4 backends
+
+Two fresh [SGLang `c8` launches](README.md#optional-sglang-comparison), one active client, same uncensored target and assistant. The server arguments confirmed explicit `marlin` then `flashinfer_cutlass`. The pinned Glimmer override picks Marlin in `auto`. Each launch had a separate 1,024-token warmup, then two cold requests per length with a 32-token output. All prompt counts were exact, all cache counts zero. Times are **seconds to first token**, not GEMM or server prefill time. Both samples are shown; the first 8K CUTLASS request was noticeably slower than the second.
+
+| FP4 runner | 8,192 tokens | 32,768 tokens | Four 128-token requests, pooled tok/s | Drafts accepted / offered | Quick tasks |
+|---|---:|---:|---:|---:|---:|
+| Marlin | 7.803, 7.663 | 31.754, 31.717 | 31.16 | 336 / 1,225 | 6/6 |
+| FlashInfer CUTLASS | 7.640, 5.956 | 25.284, 25.290 | 36.14 | 355 / 1,078 | 5/6 |
+
+CUTLASS reduced median first-token latency by **12.1% at 8K** and **20.3% at 32K**. The subsequent short decode test was 16.0% faster end to end but used 154 verification rounds instead of 175. The switch affects eligible target and draft arithmetic: Marlin uses 16-bit activations while the CUTLASS W4A4 path quantizes them. It is not a like-for-like kernel timing. `scripts/qualify.sh --backend sglang --quick --sizes 1024 --tokens 512 --reps 1 --seed 9187` returned 1 on CUTLASS: the plain JSON had the right fields, count and boolean, but the wrong station. No errors, blanks or truncations. One seed and six cases cannot establish an accuracy difference. **Keep `auto`**; retest CUTLASS on representative long prompts before adopting it.
+
 ## Fixed-trajectory and context results
 
 ### Identical verification inputs
@@ -762,6 +832,23 @@ The last replay matched **every first-position logit**. The FP64 vector report c
 The software replay matched **all 1,147 components and every logit at the first position of both prompts**. At all 11 later positions, the first unequal component was the **layer-zero attention output**. The incoming Q, K and V still matched. The first differences had maximum absolute errors of 0.0625–0.1875, with cosine at least 0.999889. This localizes the first discrepancy; it does not identify the exact arithmetic operation. On the eight-token train prompt the replay's top-1 differed at positions 4 and 7, both with tied leading replay logits. The original reference and native top-1 agreed there.
 
 The unchanged reference still misses the original first-position test (2182 vs 2084) and falls below 0.99 on the first two train positions. The table uses the existing FP32 gate cosine; exactness uses elementwise differences. This is a diagnostic, not an update to the strict prefill/decode qualification. The diagnostic took 421.9 seconds including checkpoint reads and transfers, excluding snapshot verification. Neither reference is a serving benchmark.
+
+### Multi-token attention arithmetic
+
+`scripts/precision.sh --attention-replay --receipt work/attention.json` repeats the [independent checkpoint replay](#independent-multi-position-replay) on 5, 8 and 4 tokens (17 positions). The checkpoint replays use the same projection geometry and padded norms. The uninstrumented native last logits repeated exactly; earlier positions use real prefill hidden rows reprojected with the prepared head. No observed activations are injected into the checkpoint-only paths. All logit comparisons were finite. The timings below are **not** service measurements.
+
+| Checkpoint replay vs native prefill | Layer-0 attention values different | Full logits exact | Top-1 matches | Top-1 and cosine ≥0.99 | Minimum cosine |
+|---|---:|---:|---:|---:|---:|
+| Eager attention | 36,170 | 3/17 | 15/17 | 14/17 | 0.989704 |
+| Native-style softmax at layer zero | 1 | 3/17 | 17/17 | 16/17 | 0.988251 |
+| Same softmax at every layer | 1 | 3/17 | 16/17 | 15/17 | 0.984220 |
+| Same order plus K16 QK and PV at every layer | 0 | 8/17 | 16/17 | 16/17 | 0.995294 |
+
+Layer-zero Q, K and V were already exact. Subtracting the raw score maximum, using base-2 exponents, rounding **unnormalized** weights to BF16 for PV and multiplying by the reciprocal of the pre-rounding FP32 sum removed all but one discrepancy. On separately captured layer-zero inputs, adding the [K16 accumulation model](#software-replay-of-the-first-position) to QK alone removed that last difference; adding it to PV preserved the match. Rounding after normalization instead left 17,024 differences. This distinguishes the arithmetic on these short inputs, not the exact hardware implementation.
+
+The all-layer K16 replay matched **all 374 layer-zero component vectors** and 8 complete 1,147-vector traces. The other nine first diverged in attention, as early as layer 5 (zero-based) on the four-token probe. At position 7 of the eight-token probe the replay picked 26 with a tied maximum vs native 310 despite cosine 0.997094. Software K16 took 1.49–1.52 ms per layer-zero calibration vs 0.084–0.086 ms eager (range of three probe medians, three device samples each). The diagnostic took 1,211 s including checkpoint reads. It is not an inference optimization.
+
+**The unchanged pinned reference still disagrees.** Native vs pinned met the pairwise criteria on 13/17 positions. The original first position was still 2084 vs 2182 with cosine 0.980453. These single-fragment prefill probes do not qualify decode, long context or the signed service.
 
 ### SM121 projection replay
 

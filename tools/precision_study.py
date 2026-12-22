@@ -565,7 +565,9 @@ def collect(snapshot, config):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--receipt', type=Path, required=True, help='new path for private aggregate JSON')
-    parser.add_argument('--positions', action='store_true', help='compare multiple probes at every prefill position')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--positions', action='store_true', help='compare multiple probes at every prefill position')
+    mode.add_argument('--attention-replay', action='store_true', help='isolate multi-token causal attention arithmetic')
     args = parser.parse_args(argv)
     if (Path(sys.prefix).resolve() != (bootstrap.TOOLS / 'exporter/venv').resolve()
             or os.getenv('HF_HUB_OFFLINE') != '1' or os.getenv('TRANSFORMERS_OFFLINE') != '1'):
@@ -586,13 +588,19 @@ def main(argv=None):
                           bootstrap.TOOLS / 'exporter/venv/bin/ignition')
             verification_seconds = perf_counter() - start
             with gpu_config(state, 'control') as config:
-                if args.positions:
+                if args.attention_replay:
+                    import attention_replay
+                    suite = 'glimmer-nvfp4-attention-v1'
+                    report = attention_replay.collect(snapshot, config)
+                elif args.positions:
                     import position_study
+                    suite = 'glimmer-nvfp4-positions-v1'
                     report = position_study.collect(snapshot, config)
                 else:
+                    suite = 'glimmer-nvfp4-precision-v2'
                     report = collect(snapshot, config)
             write_receipt(args.receipt, {
-                'suite': 'glimmer-nvfp4-positions-v1' if args.positions else 'glimmer-nvfp4-precision-v2',
+                'suite': suite,
                 'checkpoint': TARGET.repo, 'checkpoint_revision': TARGET.revision,
                 'checkpoint_verified': True, 'checkpoint_verification_wall_seconds': verification_seconds,
                 'hyperflare_version': bootstrap.VERSION, 'recipes_revision': bootstrap.RECIPES,
@@ -600,7 +608,7 @@ def main(argv=None):
             })
     except (LaunchError, OSError, ValueError, RuntimeError) as error:
         parser.exit(1, f'precision study: {error}\n')
-    if args.positions:
+    if args.positions or args.attention_replay:
         print(f"Recorded {len(report['probes'])} multi-position probes; diagnostic only")
         return 0
     print(f"Recorded {len(report['same_input']['packing'])} W4A4 packs and "

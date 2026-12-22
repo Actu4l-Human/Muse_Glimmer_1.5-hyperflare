@@ -418,6 +418,9 @@ def collect(snapshot, assistant, config, args):
     with torch.no_grad(), prepare(snapshot, options) as model:
         if fixed:
             return trajectory.study(model, snapshot, tokenizer, workload, args)
+        if args.native_switch:
+            import native_switch
+            return native_switch.study(model, snapshot, tokenizer, workload, args)
         if args.profile in ('tree', 'tree-context', *branches.TREES):
             return tree_report(model, snapshot, tokenizer, workload, args)
         if samples is not None:
@@ -468,14 +471,23 @@ def main():
                                              *branches.TREES, 'tree-context', *trajectory.LINEAR), default='solo',
                         help='evaluate assistant proposals or replay verification paths')
     training = parser.add_mutually_exclusive_group()
+    parser.add_argument('--trajectory-corpus', choices=('original', 'extended'),
+                        help='four original prompts or twelve across code, prose, reasoning and extraction')
     training.add_argument('--record-trajectory', type=Path, help='save control candidates and committed counts privately')
     training.add_argument('--replay-trajectory', type=Path, help='time target verification with fixed control inputs')
+    training.add_argument('--native-switch', action='store_true',
+                          help='compare host-routed native chains and contextual tree CUDA graphs offline')
     training.add_argument('--fit', type=Path, help='train the legacy diagonal selector JSON file')
     training.add_argument('--distill', type=Path, help='train a low-rank selector with prompt-level validation')
     training.add_argument('--fit-hidden', type=Path, help='fit the hidden-feature projection with prompt-level validation')
     parser.add_argument('--tokens', type=int, default=128, help='stop after reaching this many tokens in full rounds')
     parser.add_argument('--reps', type=int, default=1)
     args = parser.parse_args()
+    if args.native_switch and args.profile != 'tree-context':
+        parser.error('--native-switch requires --profile tree-context')
+    if args.trajectory_corpus and not (args.record_trajectory or args.replay_trajectory or args.native_switch):
+        parser.error('--trajectory-corpus requires recording, replay or --native-switch')
+    args.trajectory_corpus = args.trajectory_corpus or 'original'
     if args.record_trajectory:
         if args.profile != 'control':
             parser.error('recording a trajectory requires --profile control')
@@ -500,9 +512,15 @@ def main():
         snapshot, assistant = state / MODEL_ID, ASSISTANT.directory(state / 'verified-hub')
         for repo, dest in ((TARGET, snapshot), (ASSISTANT, assistant)):
             verified_view(repo, Path(os.environ['HF_CACHE']) / 'hub', dest, bootstrap.TOOLS / 'exporter/venv/bin/ignition')
-        with gpu_config(state, args.profile) as config:
+        with gpu_config(state, args.profile, native_switch=args.native_switch) as config:
             report = collect(snapshot, assistant, config, args)
         write_receipt(args.receipt, report)
+        if args.native_switch:
+            if not all(row['exact_logits'] and row['exact_commits'] for row in report['prompts']):
+                raise SystemExit('native switch eager or repeated commit comparison failed; inspect the receipt')
+            if not report['coverage_passed']:
+                raise SystemExit('native switch coverage incomplete; inspect reroutes and tree_to_native_returns')
+            return
         if args.record_trajectory or args.replay_trajectory:
             print(f"{report['exact_rounds']}/{report['rounds']} rounds with identical target logits, "
                   f"{report['top1_misses']} top-1 disagreements")

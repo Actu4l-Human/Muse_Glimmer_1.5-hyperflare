@@ -12,8 +12,10 @@ import single_user
 
 
 @contextmanager
-def gpu_config(state, profile):
+def gpu_config(state, profile, *, native_switch=False):
     """Stage before the first recipe import; never mix variants in a Python process."""
+    if native_switch and profile != 'tree-context':
+        raise ValueError('native switching requires the contextual tree overlay')
     site = experimental._managed_site()
     configure(state)
     if 'hyperflare_recipes' in sys.modules:
@@ -26,6 +28,9 @@ def gpu_config(state, profile):
                 overlay = PROFILES[profile].exporter()
                 overlay.identity(profile)
                 overlay.build(profile, site, Path(staging))
+            if native_switch:
+                from native_switch import stage
+                stage(Path(staging))
             sys.path.insert(0, staging)
         try:
             from ignition.cli.config import Configuration

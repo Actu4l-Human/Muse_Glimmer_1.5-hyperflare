@@ -140,8 +140,7 @@ class BenchmarkTests(unittest.TestCase):
             self.assertTrue(all(any(item is tool for tool in CATALOG) for item in selected['tools']))
             self.assertGreaterEqual(row['shortlist']['end_to_end_s'], row['shortlist']['request_s'])
             self.assertGreaterEqual(row['shortlist']['end_to_end_s'], row['shortlist']['rank_s'])
-            if len(selected['tools']) == len(CATALOG):
-                self.assertNotEqual(full['tools'], selected['tools'])
+            self.assertEqual(selected['tools'], [t for t in full['tools'] if t in selected['tools']])
         aggregate = report['summary']
         self.assertEqual(aggregate['cold_pairs'], len(pairs))
         self.assertLess(aggregate['cold_shortlist_minus_full']['prompt']['p50'], 0)
@@ -153,6 +152,44 @@ class BenchmarkTests(unittest.TestCase):
         for secret in ('private response text', 'private-call-', 'private extra', 'HN-42', 'inventory_on_hand',
                        TASKS[0].prompt, *(kwargs['cache_salt'] for _, kwargs in warmup)):
             self.assertNotIn(secret, serialized)
+
+    def test_deferred_discovery_counts_real_turns_and_rejects_unexpected_searches(self):
+        task = TASKS[0]
+
+        class SearchClient(FakeClient):
+            def chat(self, messages, **kwargs):
+                if kwargs['tools'][0]['function']['name'] == 'search_tools':
+                    self.requests.append((messages, kwargs))
+                    return reply([call('search_tools', value, f'call-{i}')
+                                  for i, value in enumerate(self.queries, 1)]) | {
+                        'prompt': 20, 'cached': 0, 'n': 2, 'first_s': 0.1, 'tool_s': 0.2}
+                return super().chat(messages, **kwargs)
+
+        with patch('tool_shortlist.TASKS', (task,)):
+            query = '{"query":"physical on hand warehouse quantity"}'
+            for queries, calls in (((query,), 2), ((query, '{"query":"other"}'), 1),
+                                   (('{"query":"physical on hand", "tool":"inventory_adjust"}',), 1)):
+                with self.subTest(queries=queries):
+                    client = SearchClient()
+                    client.queries = queries
+                    data = run(client, options(['--receipt', 'unused', '--deferred', '--no-warmup']))
+                    row = data['pairs'][0]['deferred']
+                    deferred = data['summary']['arms']['deferred']
+                    self.assertEqual(deferred['requests'], calls)
+                    self.assertNotIn('first_s', deferred['metrics'])
+                    self.assertNotIn('tool_s', deferred['metrics'])
+                    self.assertEqual((row['search'] or row)['tool_s'], 0.2)
+                    self.assertEqual(len(client.requests), 2 + calls)
+                    for _, options_sent in client.requests:
+                        names = [t['function']['name'] for t in options_sent['tools']]
+                        self.assertEqual(options_sent['parallel_tool_calls'], names != ['search_tools'])
+                    self.assertEqual(row['grade']['success'], calls == 2)
+                    if calls == 2:
+                        self.assertEqual(row['prompt'], 20 + row['final']['prompt'])
+                        self.assertEqual(row['n'], 7)
+                        continuation, = [m for m, _ in client.requests if len(m) > 1]
+                        self.assertEqual(continuation[-1]['tool_call_id'], 'call-1')
+                    self.assertNotIn('physical on hand', json.dumps(data))
 
     def test_request_failure_has_no_retry_and_is_not_counted_as_cold(self):
         class Errors(FakeClient):

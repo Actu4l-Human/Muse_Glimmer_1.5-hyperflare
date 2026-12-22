@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Short-prefill arithmetic ablation after the layer-zero Q, K and V taps."""
+"""Short-prefill attention arithmetic: layer-zero ablation and full-stack replay."""
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
+from itertools import pairwise
 import json
 import math
 from statistics import median
@@ -20,6 +21,7 @@ _PROBES = (*_PROMPTS, ('held_out', 'Clouds drift.'))
 _FRAGMENT_KEYS = 16
 _LOG2_E = math.log2(math.e)
 _CANDIDATE = 'exp2_shift_first_bf16_exp'
+_STACK = 'k16_qk_and_pv'
 _REPEATS = 3
 _QKV = ('attention_query', 'attention_key', 'attention_value')
 _STAGES = ('qk_dot', 'score_before_max_shift', 'exponent', 'denominator', 'pv_operand', 'pv_accumulator')
@@ -34,17 +36,23 @@ class _Math:
     probability: str = 'bf16_exp'
     reciprocal_multiply: bool = True
     fp64_pv_reduction: bool = False
+    k16_qk: bool = False
+    k16_pv: bool = False
 
 
-# Fixed before looking at target outputs. Each alternative differs from its named neighbor
-# in one operation; the eager implementation below is measured as a separate baseline.
+# Each alternative changes one operation from its named neighbor. The stack
+# trial adds the same K16 accumulation model already used in W4A16 projections.
 _NATIVE_SHAPED = _Math()
+_K16_QK = replace(_NATIVE_SHAPED, k16_qk=True)
+_K16_STACK = replace(_K16_QK, k16_pv=True)
 _NORMALIZE_FIRST = replace(_NATIVE_SHAPED, probability='bf16_normalized')
 _NORMALIZED_SCALED = replace(_NORMALIZE_FIRST, scale_first=True)
 _NATURAL_SOFTMAX = replace(_NORMALIZED_SCALED, base2=False)
 _ROUND_QK = replace(_NATURAL_SOFTMAX, round_qk=True)
 _HYPOTHESES = {
     _CANDIDATE: (_NATIVE_SHAPED, None),
+    'k16_qk': (_K16_QK, _CANDIDATE),
+    _STACK: (_K16_STACK, 'k16_qk'),
     'natural_exp_shift_first': (replace(_NATIVE_SHAPED, base2=False), _CANDIDATE),
     'exp2_scale_first': (replace(_NATIVE_SHAPED, scale_first=True), _CANDIDATE),
     'exp2_normalize_before_bf16': (_NORMALIZE_FIRST, _CANDIDATE),
@@ -78,13 +86,43 @@ def _denominator(exponent):
     return ((lane0 + lane2) + (lane1 + lane3)).unsqueeze(-1)
 
 
+def _k16_dot(left, right):
+    """Broadcast BF16 dot products using the software W4A16 K16 hypothesis.
+
+    Align the products and prior C with 25 fractional bits, truncate signed
+    terms, then round the exact sum towards zero to FP32 after each fragment.
+    The last fragment can omit zero padding. No matmul or native attention.
+    """
+    import torch
+
+    def exponent(x):
+        return (torch.frexp(x).exponent - 1).clamp_min_(-126)
+
+    carry = None
+    for a, b in zip(left.split(16, dim=-1), right.split(16, dim=-1), strict=True):
+        product = a.double() * b.double()
+        # Use E(a) + E(b), not the exponent of the normalized product.
+        common = (exponent(a) + exponent(b)).masked_fill_(product == 0, -133).amax(-1)
+        if carry is not None:
+            common = torch.maximum(common, exponent(carry).masked_fill_(carry == 0, -133))
+        shift = 25 - common
+        aligned = torch.ldexp(product, shift.unsqueeze(-1)).trunc_().sum(-1)
+        if carry is not None:
+            aligned.add_(torch.ldexp(carry.double(), shift).trunc_())
+        total = torch.ldexp(aligned, -shift)
+        nearest = total.float()
+        carry = torch.where(nearest.double().abs() > total.abs(),
+                            torch.nextafter(nearest, nearest.new_zeros(())), nearest)
+    return carry
+
+
 def _evaluate(query, key, value, visible, scaling, math_model):
     """Head-major BF16 inputs, [query, key] visibility, BF16 output and local FP32 stages.
 
     The masked generic b12x extend path keeps FP32 QK through max subtraction, scales
     into base-2, and rounds the operands of PV (not its denominator) to BF16. PyTorch
-    reductions/exp2/reciprocal here do not emulate SM121 MMA internal precision or PTX
-    approximate instructions. Explicit products avoid a TF32 matmul policy dependency.
+    reductions and the optional software K16 model are hypotheses, not a hardware
+    contract. Explicit products avoid a TF32 matmul policy dependency.
     """
     import torch
 
@@ -95,7 +133,8 @@ def _evaluate(query, key, value, visible, scaling, math_model):
             or visible.shape != (rows, rows)):
         raise ValueError('attention hypothesis requires short square grouped-query self-attention')
     q = query.float().unflatten(0, (kv_heads, heads // kv_heads))
-    qk = (q.unsqueeze(-2) * key.float()[:, None, None, :, :]).sum(-1).flatten(0, 1)
+    a, b = q.unsqueeze(-2), key.float()[:, None, None, :, :]
+    qk = (_k16_dot(a, b) if math_model.k16_qk else (a * b).sum(-1)).flatten(0, 1)
     if math_model.round_qk:
         qk = qk.bfloat16().float()
     multiplier = scaling * _LOG2_E if math_model.base2 else scaling
@@ -120,8 +159,14 @@ def _evaluate(query, key, value, visible, scaling, math_model):
     reduction_type = torch.float64 if math_model.fp64_pv_reduction else torch.float32
     p = operand.to(reduction_type).unflatten(0, (kv_heads, heads // kv_heads))
     # A zero softmax weight must not expose a NaN from a causally invisible V.
-    weighted = p.unsqueeze(-1) * value.to(reduction_type)[:, None, None, :, :]
-    accum = weighted.masked_fill_(~visible[None, None, :, :, None], 0).sum(-2).flatten(0, 1).float()
+    v = value.to(reduction_type)[:, None, None, :, :]
+    if math_model.k16_pv:
+        v = v.masked_fill(~visible[None, None, :, :, None], 0)
+        accum = _k16_dot(p.unsqueeze(-2), v.transpose(-1, -2))
+    else:
+        weighted = p.unsqueeze(-1) * v
+        accum = weighted.masked_fill_(~visible[None, None, :, :, None], 0).sum(-2)
+    accum = accum.flatten(0, 1).float()
     if normalized:
         output = accum
     elif math_model.reciprocal_multiply:
@@ -132,32 +177,32 @@ def _evaluate(query, key, value, visible, scaling, math_model):
 
 
 @contextmanager
-def _layer_zero_candidate():
+def _candidate_attention(model=_NATIVE_SHAPED, *, all_layers=False):
     """Patch only the candidate software call; the native and pinned paths never use this."""
     from transformers.models.muse_glimmer import modeling_muse_glimmer as implementation
 
     eager = implementation.eager_attention_forward
 
     def attention(module, query, key, value, attention_mask, scaling, dropout=0.0, **kwargs):
-        if module.layer_idx != 0:
+        if not all_layers and module.layer_idx != 0:
             return eager(module, query, key, value, attention_mask, scaling, dropout=dropout, **kwargs)
         if query.shape[0] != 1 or query.shape[-2] != key.shape[-2] or dropout or attention_mask is None:
-            raise RuntimeError('layer-zero candidate requires one short, masked, dropout-free prefill')
+            raise RuntimeError('candidate requires one short, masked, dropout-free prefill')
         # numerical.reference builds the stock additive mask (zero on visible keys).
         output, (_, _, _, denominator, operand, _) = _evaluate(
-            query[0], key[0], value[0], attention_mask[0, 0] == 0, scaling, _NATIVE_SHAPED)
+            query[0], key[0], value[0], attention_mask[0, 0] == 0, scaling, model)
         return output.transpose(0, 1)[None].contiguous(), (operand / denominator)[None].to(query.dtype)
 
     with patch.object(implementation, 'eager_attention_forward', attention):
         yield
 
 
-def _software(snapshot, tokens, positions, device, geometry, *, candidate):
+def _software(snapshot, tokens, positions, device, geometry, *, attention):
     from hyperflare_recipes.reference import qwen38_quant
 
     tape = _Rows(len(tokens))
     replay = _Replay(geometry, qwen38_quant.read_nvfp4_projection)
-    with (_layer_zero_candidate() if candidate else nullcontext(), _reference_taps_and_norms(tape),
+    with (attention, _reference_taps_and_norms(tape),
           patch.object(qwen38_quant, 'read_nvfp4_projection', replay.read_projection),
           patch.object(qwen38_quant, 'nvfp4_linear_reference', replay.linear)):
         logits = reference(snapshot, tokens, positions, device)
@@ -178,6 +223,20 @@ def _stage_rows(stages, position, keys):
     qk, scores, exponent, denominator, operand, pv = stages
     return (qk[:, position, keys], scores[:, position, keys], exponent[:, position, keys],
             denominator[:, position], operand[:, position, keys], pv[:, position])
+
+
+def _stage_deltas(left, right, model, neighbor):
+    # A raw dot and a scaled log weight are not comparable, nor are PV
+    # intermediates on opposite sides of the softmax normalization.
+    same_scores = model.scale_first == neighbor.scale_first and (not model.scale_first or model.base2 == neighbor.base2)
+    same_pv = (model.probability == 'bf16_normalized') == (neighbor.probability == 'bf16_normalized')
+    result = {}
+    for stage, a, b in zip(_STAGES, left, right, strict=True):
+        if ((stage == 'score_before_max_shift' and not same_scores) or (stage.startswith('pv_') and not same_pv)):
+            result[stage] = {'not_compared': 'different_quantity'}
+        else:
+            result[stage] = _delta(a, b)
+    return result
 
 
 def _measure(run, device):
@@ -236,9 +295,8 @@ def _native_input_calibration(tape, device, *, heads, kv_heads, width, window):
             if neighbor is not None:
                 left, right = _stage_rows(stages[name], index, keys), _stage_rows(stages[neighbor], index, keys)
                 comparison['one_change_neighbor'] = neighbor
-                comparison['stages_vs_modeled_neighbor'] = {
-                    stage: _delta(a, b) for stage, a, b in zip(_STAGES, left, right, strict=True)
-                }
+                comparison['stages_vs_modeled_neighbor'] = _stage_deltas(
+                    left, right, _HYPOTHESES[name][0], _HYPOTHESES[neighbor][0])
                 comparison['attention_vs_modeled_neighbor'] = _delta(output[index], outputs[neighbor][index])
             methods[name] = comparison
         rows.append({'input_position_1_based': index + 1, 'modes': methods})
@@ -272,47 +330,52 @@ def collect(snapshot, config):
             begin = perf_counter()
             pinned = reference(snapshot, tokens, positions, device)
             timing['unchanged_pinned_reference_wall_seconds'] = perf_counter() - begin
-            begin = perf_counter()
-            baseline, baseline_tape = _software(snapshot, tokens, positions, device, geometry, candidate=False)
-            timing['checkpoint_eager_wall_seconds'] = perf_counter() - begin
-            begin = perf_counter()
-            candidate, candidate_tape = _software(snapshot, tokens, positions, device, geometry, candidate=True)
-            timing['checkpoint_candidate_wall_seconds'] = perf_counter() - begin
+            paths = (
+                ('checkpoint_eager', nullcontext()),
+                ('checkpoint_candidate', _candidate_attention()),
+                ('checkpoint_softmax', _candidate_attention(all_layers=True)),
+                ('checkpoint_stack', _candidate_attention(_K16_STACK, all_layers=True)),
+            )
+            replays, layer_zero, divergences = {}, {}, {}
+            for label, intervention in paths:
+                begin = perf_counter()
+                replays[label], tape = _software(snapshot, tokens, positions, device, geometry, attention=intervention)
+                timing[f'{label}_wall_seconds'] = perf_counter() - begin
+                divergences[label] = tape.compare(target_tape, layer_count)
+                layer_zero[label] = {c: tape.values[0, c] for c in LAYER_COMPONENTS}
+                del tape
             begin = perf_counter()
             calibration = _native_input_calibration(target_tape, device, **shape)
             timing['native_input_calibration_wall_seconds'] = perf_counter() - begin
             begin = perf_counter()
-            eager_divergence = baseline_tape.compare(target_tape, layer_count)
-            candidate_divergence = candidate_tape.compare(target_tape, layer_count)
             rows = []
             for index, position in enumerate(positions):
-                pairs = (
-                    ('native_prefill', target[index], 'unchanged_pinned', pinned[position]),
-                    ('checkpoint_eager', baseline[position], 'native_prefill', target[index]),
-                    ('checkpoint_candidate', candidate[position], 'native_prefill', target[index]),
-                    ('checkpoint_candidate', candidate[position], 'checkpoint_eager', baseline[position]),
-                    ('checkpoint_eager', baseline[position], 'unchanged_pinned', pinned[position]),
-                    ('checkpoint_candidate', candidate[position], 'unchanged_pinned', pinned[position]),
-                )
+                pairs = [('native_prefill', target[index], 'unchanged_pinned', pinned[position])]
+                for label, outputs in replays.items():
+                    pairs.append((label, outputs[position], 'native_prefill', target[index]))
+                    pairs.append((label, outputs[position], 'unchanged_pinned', pinned[position]))
+                # Compare neighboring interventions separately from native and pinned logits.
+                for right, left in pairwise(replays):
+                    pairs.append((left, replays[left][position], right, replays[right][position]))
                 logits = [_logits(a, b, position, x, y) | {
                     'candidate_nonfinite_values': int((~torch.isfinite(x)).sum()),
                     'baseline_nonfinite_values': int((~torch.isfinite(y)).sum()),
                 } for a, x, b, y in pairs]
                 components = {}
                 for component in LAYER_COMPONENTS:
-                    key = (0, component)
-                    eager, proposed, observed = (tape.values[key][index]
-                                                for tape in (baseline_tape, candidate_tape, target_tape))
-                    components[component] = {'checkpoint_eager_vs_native': _delta(eager, observed),
-                                             'checkpoint_candidate_vs_native': _delta(proposed, observed),
-                                             'checkpoint_candidate_vs_checkpoint_eager': _delta(proposed, eager)}
+                    observed = target_tape.values[0, component][index]
+                    components[component] = {
+                        f'{label}_vs_native': _delta(data[component][index], observed)
+                        for label, data in layer_zero.items()
+                    }
+                    components[component]['checkpoint_candidate_vs_checkpoint_eager'] = _delta(
+                        layer_zero['checkpoint_candidate'][component][index], layer_zero['checkpoint_eager'][component][index])
                 rows.append({
                     'input_position_1_based': position,
                     'native_logits_source': ('observed_uninstrumented_prefill_last' if position == len(tokens)
                                              else 'real_prefill_hidden_reprojected_with_prepared_one_row_head'),
                     'logits': logits, 'layer_zero_components': components,
-                    'checkpoint_eager_vs_native_trace': eager_divergence[index],
-                    'checkpoint_candidate_vs_native_trace': candidate_divergence[index],
+                    **{f'{label}_vs_native_trace': trace[index] for label, trace in divergences.items()},
                 })
             timing['comparison_wall_seconds'] = perf_counter() - begin
             results.append({'name': name, 'held_out': probe_index >= len(_PROMPTS), 'token_ids': tokens,
@@ -336,7 +399,9 @@ def collect(snapshot, config):
             'hypotheses': {name: asdict(model) | {'one_change_neighbor': neighbor}
                            for name, (model, neighbor) in _HYPOTHESES.items()},
             'candidate': _CANDIDATE,
-            'selection': 'fixed_from_pinned_source_before_running_probes_not_fitted_to_native_outputs',
+            'stack': _STACK,
+            'selection': ('Layer-zero candidate from pinned source; K16 stack investigated after the initial '
+                          'layer-zero comparison. No parameters fitted to native outputs.'),
             'native_math': ('BF16 grouped Q/K/V; Q already normalized, scaled by qk_scale_factor and rotated. '
                             'FP32 QK accumulator, raw-score causal maximum, exp2.approx.ftz((QK - max) * '
                             'log2(e) / sqrt(head_dim)), unrounded FP32 denominator, BF16 exponents × BF16 V '
@@ -344,9 +409,12 @@ def collect(snapshot, config):
             'transformers_math': ('BF16 QK output and scaled scores; additive causal mask, FP32 softmax, '
                                   'normalized weights rounded to BF16, BF16 PV output.'),
             'checkpoint_replays': ('Separate checkpoint-only trajectories with identical projection geometry and '
-                                   f'{_PREFILL_ROWS}-row staged norms inherited from position_study. Only layer zero '
-                                   'changes from eager to the chosen arithmetic; all later layers remain eager.'),
-            'native_input_calibration': ('Identical captured layer-zero Q/K/V, never injected into either '
+                                   f'{_PREFILL_ROWS}-row staged norms inherited from position_study. Candidate changes '
+                                   'layer zero only. Softmax applies the same shift-first exp2, unnormalized BF16 '
+                                   'PV weights and FP32 denominator at every layer. Stack keeps that order and '
+                                   'changes only QK and PV to software K16 dots (25-bit alignment and '
+                                   'round-toward-zero FP32 accumulation) throughout.'),
+            'native_input_calibration': ('Identical captured layer-zero Q/K/V, never injected into any '
                                          'checkpoint replay. Only the final attention vector is a native '
                                          'observation; stage deltas are between software hypotheses.'),
             'limits': ('One real prefix per probe in the first 16-key fragment; no inter-tile normalization, '

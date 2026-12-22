@@ -14,9 +14,29 @@ from receipts import write_receipt
 
 
 FORMAT = 'glimmer-dflash2-trajectory-v1'
-LINEAR = ('control', 'verify', 'matched', 'matched-stream', 'mlp-pipeline')
+LINEAR = ('control', 'verify', 'matched', 'matched-stream', 'mlp-pipeline', 'scale-layout')
 TREE = ('tree-verify', 'tree-context')
 WIDTH = 16
+EXTRA_PROMPTS = (
+    ('reasoning', 'A ferry loads 11 cars per crossing. Loading takes 3 minutes, crossing takes 12, and unloading '
+                  'takes 4. It returns empty in 12 minutes. How soon can 46 cars reach the far shore? Explain.'),
+    ('extraction', 'Read this log in order: Jun 2, Elm 3 red crates; Jun 3, Ash 6 blue; Jun 5, Elm 2 red '
+                   'returned; Jun 8, Ash 1 red. Return one JSON object with net counts by depot and color.'),
+    ('reasoning', 'Find all ways to pay 48 cents with exactly eight coins using pennies, nickels, dimes and '
+                  'quarters. Show why your list is complete, including the possibility of no solution.'),
+    ('extraction', 'Make a chronological table of train, platform and time. The 19:12 Birch service moves from '
+                   '3 to 8. Oak at 19:05 stays on 1. The 18:58 Pine is cancelled. Exclude cancellations.'),
+)
+
+
+def prompts(workload, corpus):
+    # Keep original inputs and seeds byte-for-byte compatible with v1 recordings.
+    lanes = 4 if corpus == 'original' else 8
+    for domain, messages, params in benchmark.decode_jobs(workload, 0, lanes):
+        yield domain, messages, params['seed']
+    if corpus == 'extended':
+        for i, (domain, prompt) in enumerate(EXTRA_PROMPTS):
+            yield domain, benchmark.user(prompt), 16600 + i
 
 
 def digest(value):
@@ -149,11 +169,13 @@ def study(model, snapshot, tokenizer, workload, args):
 
     forwards = next(x for x in model.resources if isinstance(x, dict) and ROUND in x)
     spec = forwards[ROUND]
-    jobs = [(domain, encode(snapshot, tokenizer, messages), params['seed'])
-            for domain, messages, params in benchmark.decode_jobs(workload, 0, 4)]
+    jobs = [(domain, encode(snapshot, tokenizer, messages), seed)
+            for domain, messages, seed in prompts(workload, args.trajectory_corpus)]
     meta = dict(format=FORMAT, target=TARGET.revision, assistant=ASSISTANT.revision,
                 recipes=bootstrap.RECIPES, control=PROFILES['control'].fingerprint(),
                 budget=args.tokens, prompts_sha256=digest(jobs))
+    if args.trajectory_corpus != 'original':
+        meta['corpus'] = args.trajectory_corpus
     traces = []
     if args.replay_trajectory:
         with args.replay_trajectory.open('rb') as source:

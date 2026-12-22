@@ -109,7 +109,8 @@ def study(snapshot):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--receipt', required=True, type=Path)
-    parser.add_argument('--profile', choices=('projection', 'w4a16', 'stream', 'mlp-pipeline'), default='projection')
+    mlp_profiles = ('mlp-pipeline', 'scale-layout')
+    parser.add_argument('--profile', choices=('projection', 'w4a16', 'stream', *mlp_profiles), default='projection')
     args = parser.parse_args()
     if os.environ.get('HF_HUB_OFFLINE') != '1':
         parser.error('use scripts/projections.sh for managed offline execution')
@@ -120,9 +121,12 @@ def main():
         snapshot = state / MODEL_ID
         verified_view(TARGET, Path(os.environ['HF_CACHE']) / 'hub', snapshot, bootstrap.TOOLS / 'exporter/venv/bin/ignition')
         with gpu_config(state, args.profile):
-            if args.profile == 'mlp-pipeline':
-                import mlp_pipeline
-                results = mlp_pipeline.study(snapshot)
+            if args.profile in mlp_profiles:
+                if args.profile == 'scale-layout':
+                    import scale_layout as mlp
+                else:
+                    import mlp_pipeline as mlp
+                results = mlp.study(snapshot)
                 passed = results['passed']
             elif args.profile in ('w4a16', 'stream'):
                 import gb10_w4a16_study
@@ -133,7 +137,7 @@ def main():
                 passed = not any(row['different_bf16'] for group in results.values() for row in group.values())
     report = dict(target=TARGET.revision, recipes=bootstrap.RECIPES, rows=16,
                   profile=args.profile, passed=passed, measurements=results)
-    if args.profile != 'mlp-pipeline':
+    if args.profile not in mlp_profiles:
         report['layer'] = 0
     write_receipt(args.receipt, report)
     return int(not passed)

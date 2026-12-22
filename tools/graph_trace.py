@@ -32,6 +32,8 @@ def region(name, grid_x):
         return 'stream_w4a16'
     if 'GlimmerGB10W4A16Kernel' in name:
         return 'gb10_w4a16'
+    if 'GlimmerScaleLayoutDenseGemmKernel' in name:
+        return 'scale_layout'
     if 'GlimmerMlpPipelineDenseGemmKernel' in name:
         return 'mlp_pipeline'
     if 'GlimmerK512DenseGemmKernel' in name:
@@ -105,7 +107,7 @@ def projection_grids(nodes):
             break
         kernel = region(name, x)
         if kernel in ('nvfp4_multirow', 'vocabulary_gemv', 'stream_w4a16', 'gb10_w4a16',
-                      'dense_gemm', 'compact_k512', 'mlp_pipeline'):
+                      'dense_gemm', 'compact_k512', 'mlp_pipeline', 'scale_layout'):
             totals[phase, kernel, x, y, z].append(end - start)
     return {(*key, len(times)): sum(times) for key, times in totals.items()}
 

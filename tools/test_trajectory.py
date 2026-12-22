@@ -7,11 +7,21 @@ import unittest
 from unittest.mock import patch
 
 from context_tree import use_tree
+from native_switch import _covered, route
 import draft_study
-from trajectory import validate
+from trajectory import digest, prompts, validate
 
 
 class TrajectoryTests(unittest.TestCase):
+    def test_corpus_change_prevents_reusing_old_traces_but_preserves_comparable_subset(self):
+        workload = draft_study.benchmark.options(['--seed', '9187', '--receipt', 'unused'])
+        original = list(prompts(workload, 'original'))
+        extended = list(prompts(workload, 'extended'))
+        self.assertEqual(extended[:4], original)
+        self.assertNotEqual(digest(original), digest(extended))
+        self.assertEqual({domain for domain, _, _ in extended[4:]}, {'code', 'prose', 'reasoning', 'extraction'})
+        self.assertEqual(len({seed for _, _, seed in extended}), len(extended))
+
     def test_full_round_can_overshoot_budget_but_cannot_start_after_it(self):
         row = dict(commit=16, candidates=list(range(16)), top1=[0] * 16, logits_sha256='a' * 64)
         validate([row, row], 18, 16)
@@ -51,6 +61,25 @@ class TrajectoryTests(unittest.TestCase):
         self.assertTrue(report(208, {})['passed'])
         self.assertFalse(report(208, {'auxiliary': {'unequal_values': 1}})['passed'])
         self.assertFalse(report(208, {'uncommitted_kv_changes': 1})['passed'])
+
+    def test_mixed_coverage_requires_resuming_the_native_graph_in_the_same_request(self):
+        chain = dict(routes=['native', 'native'], reroutes=0)
+        outbound = dict(routes=['native', 'tree'], reroutes=1)
+        back = dict(routes=['native', 'tree', 'native'], reroutes=0)
+        self.assertTrue(_covered([chain], True))
+        self.assertFalse(_covered([outbound], True))
+        self.assertFalse(_covered([outbound, chain], False))
+        self.assertFalse(_covered([back], False))
+        self.assertTrue(_covered([outbound, back], False))
+
+    def test_only_a_complete_chain_can_enter_native_attention(self):
+        self.assertEqual(route(16, True), 'native')
+        self.assertEqual(route(16, False), 'tree')
+        for primary in range(12, 16):
+            self.assertEqual(route(primary, True), 'tree')
+        for primary in (0, 11, 17):
+            with self.assertRaises(ValueError):
+                route(primary, True)
 
     def test_context_uses_only_completed_rounds_and_excludes_the_prefill_token(self):
         self.assertFalse(use_tree(128, 12, 60 * 8))

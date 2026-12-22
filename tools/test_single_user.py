@@ -100,10 +100,11 @@ class TraceTests(unittest.TestCase):
         nodes = [(1, 0, 3, 'NVFP4MultiRow', 104, 4, 1), (2, 3, 4, graph_trace.WALK, 1, 1, 1),
                  (3, 4, 6, 'NVFP4MultiRow', 104, 4, 1), (4, 6, 9, 'NVFP4MultiRow', 104, 4, 1),
                  (5, 9, 17, 'GlimmerMlpPipelineDenseGemmKernel', 624, 1, 1),
-                 (6, 17, 18, graph_trace.TARGET, 1, 1, 1), (7, 18, 19, 'NVFP4MultiRow', 104, 2, 1)]
+                 (6, 17, 22, 'GlimmerScaleLayoutDenseGemmKernel', 104, 1, 1),
+                 (7, 22, 23, graph_trace.TARGET, 1, 1, 1), (8, 23, 24, 'NVFP4MultiRow', 104, 2, 1)]
         self.assertEqual(graph_trace.projection_grids(nodes), {
             ('draft', 'nvfp4_multirow', 104, 4, 1, 1): 3, ('target', 'nvfp4_multirow', 104, 4, 1, 2): 5,
-            ('target', 'mlp_pipeline', 624, 1, 1, 1): 8})
+            ('target', 'mlp_pipeline', 624, 1, 1, 1): 8, ('target', 'scale_layout', 104, 1, 1, 1): 5})
 
     def test_graph_only_trace_cannot_be_reported_as_kernel_timings(self):
         db = sqlite3.connect(':memory:')

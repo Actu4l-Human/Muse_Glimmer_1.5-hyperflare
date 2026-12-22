@@ -95,6 +95,21 @@ class VerifiedMountTests(unittest.TestCase):
         self.assertEqual(args[args.index('--max-running-requests') + 1], '4')
         self.assertEqual(args[args.index('--served-model-name') + 1], 'benchmark-name')
 
+    def test_cutlass_changes_only_gemm_not_attention_or_draft_settings(self):
+        def preview(*options):
+            with (patch.dict(os.environ, {'STATE_DIR': str(self.state), 'HF_CACHE': str(self.hub.parent)}, clear=True),
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(sglang.main(['--dry-run', *options]), 0)
+                return shlex.split(output.getvalue())
+
+        original = preview()
+        index = original.index('--fp4-gemm-backend') + 1
+        self.assertEqual(original[index], 'auto')
+        for backend in ('flashinfer_cutlass', 'marlin'):
+            expected = original.copy()
+            expected[index] = backend
+            self.assertEqual(preview('--fp4-gemm-backend', backend), expected)
+
 
 class ContainerLifecycleTests(unittest.TestCase):
     def test_create_failure_cannot_remove_unrelated_container(self):
@@ -112,7 +127,8 @@ class ContainerLifecycleTests(unittest.TestCase):
 
     def test_health_failure_removes_owned_container(self):
         container_id = 'b' * 64
-        args = SimpleNamespace(port=8888, context=65536, profile='c1', model='benchmark-name', gpu_mode='cdi')
+        args = SimpleNamespace(port=8888, context=65536, profile='c1', model='benchmark-name', gpu_mode='cdi',
+                               fp4_gemm_backend='auto')
         with (patch.object(sglang, 'check_host'), patch.object(sglang, 'docker_run', return_value=container_id) as run,
               patch.object(sglang.subprocess, 'Popen') as attach,
               patch.object(sglang, 'wait_ready', side_effect=sglang.LaunchError('health/model check timed out'))):
@@ -123,7 +139,8 @@ class ContainerLifecycleTests(unittest.TestCase):
 
     def test_sigterm_during_create_cleans_container_without_starting_it(self):
         container_id = 'c' * 64
-        args = SimpleNamespace(port=8888, context=65536, profile='c1', model='benchmark-name', gpu_mode='cdi')
+        args = SimpleNamespace(port=8888, context=65536, profile='c1', model='benchmark-name', gpu_mode='cdi',
+                               fp4_gemm_backend='auto')
 
         def docker(_options, *command, **_kwargs):
             if command[:2] == ('container', 'create'):
