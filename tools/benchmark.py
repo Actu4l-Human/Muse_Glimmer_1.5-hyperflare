@@ -64,6 +64,8 @@ GPU_FIELDS = (
 )
 SPEC_COUNTERS = ('rounds', 'gpu_nanoseconds', 'emitted_tokens', 'offered_drafts', 'accepted_drafts')
 SPEC_GROUP = {f'flare_speculative_{name}_total': name for name in SPEC_COUNTERS}
+SCHED_GROUP = {f'flare_scheduler_{name}_total': name for name in ('executions', 'execution_nanoseconds')}
+SCHED_REASONS = ('ordinary', 'discovery', 'timing_refresh', 'acceptance_learning')
 CLAMP = 'flare_sampling_parameter_clamped_total'
 RESTORE = 'flare_host_cache_restores_total'
 SCALARS = {
@@ -72,6 +74,7 @@ SCALARS = {
     'flare_verification_request_rounds_total', 'flare_requests_admitted_total',
     'flare_snapshot_evictions_total', 'flare_preemptions_total', 'flare_host_cache_hits_total',
     'flare_cache_reused_tokens_total', 'flare_device_kv_pages_demoted_total',
+    'flare_replay_gpu_nanoseconds_total', 'flare_replay_readiness_wait_nanoseconds_total',
     'sglang:spec_num_accepted_tokens_total', 'sglang:spec_num_draft_tokens_total',
     'sglang:spec_num_drafts_total', 'sglang:spec_num_verify_total',
     'sglang:prompt_tokens_total', 'sglang:generation_tokens_total',
@@ -124,11 +127,15 @@ def options(argv=None):
     parser.add_argument('--top-p', type=finite, default=0.95)
     parser.add_argument('--top-k', type=int, default=64)
     parser.add_argument('--gpu-interval', type=finite, default=1.0, help='GPU/memory sampling period in seconds')
+    parser.add_argument('--scheduler-detail', action='store_true',
+                        help='read Hyperflare scheduler counters between decode bursts, outside timed windows')
     parser.add_argument('--cache-phase', choices=('exercise', 'prime', 'restore'), default='exercise',
                         help='prime and restore bracket an operator-managed restart')
     parser.add_argument('--cache-id', help='a fresh opaque identifier reused only between prime and restore')
     parser.add_argument('--receipt', type=Path, required=True)
     args = parser.parse_args(argv)
+    if args.scheduler_detail and (args.mode != 'decode' or args.backend != 'hyperflare'):
+        parser.error('--scheduler-detail requires Hyperflare decode')
     limit = 4 if args.backend == 'hyperflare' else 8
     if args.clients > limit:
         parser.error(f'{args.backend} supports at most {limit} benchmark clients')
@@ -182,7 +189,7 @@ def parse_counters(text):
             continue
         name, raw, value = match.groups()
         labels = ()
-        if name in SPEC_GROUP or name in (CLAMP, RESTORE):
+        if name in SPEC_GROUP or name in SCHED_GROUP or name in (CLAMP, RESTORE):
             fields = dict(LABEL.findall(raw or ''))
             if name in SPEC_GROUP:
                 batch, width = (fields.get(k, '') for k in ('batch', 'width'))
@@ -190,6 +197,10 @@ def parse_counters(text):
                         and width.isascii() and width.isdigit()):
                     continue
                 labels = (int(batch), int(width))
+            elif name in SCHED_GROUP:
+                if len(fields) != 1 or fields.get('reason') not in SCHED_REASONS:
+                    continue
+                labels = (fields['reason'],)
             else:
                 key = 'parameter' if name == CLAMP else 'tier'
                 allowed = SAMPLING if name == CLAMP else ('gpu', 'dram', 'nvme')
@@ -212,6 +223,7 @@ def counter_delta(before, after):
     if before is None or after is None:
         return None
     scalars, groups, clamps, restores, reset = {}, {}, {}, {}, set()
+    scheduler = {}
     for (name, labels) in before.keys() | after.keys():
         prior = before.get((name, labels), 0)
         current = after.get((name, labels))
@@ -222,6 +234,8 @@ def counter_delta(before, after):
         if name in SPEC_GROUP:
             batch, width = labels
             groups.setdefault(labels, {'batch': batch, 'width': width})[SPEC_GROUP[name]] = delta
+        elif name in SCHED_GROUP:
+            scheduler.setdefault(labels[0], {})[SCHED_GROUP[name]] = delta
         elif name == CLAMP:
             clamps[labels[0]] = delta
         elif name == RESTORE:
@@ -230,7 +244,8 @@ def counter_delta(before, after):
             scalars[name] = delta
     return {'counters': scalars, 'speculative_by_batch_width': [group for key, group in sorted(groups.items())
             if any(group.get(metric, 0) for metric in SPEC_COUNTERS)],
-            'sampling_clamps': clamps, 'cache_restores': restores, 'reset_or_missing': sorted(reset)}
+            'scheduler_by_reason': scheduler, 'sampling_clamps': clamps, 'cache_restores': restores,
+            'reset_or_missing': sorted(reset)}
 
 
 def scrape(client):
@@ -365,7 +380,8 @@ def decode_jobs(args, rep, lanes):
 
 def decode_warmup(client, args, pool):
     jobs = list(decode_jobs(args, -1, args.clients))
-    burst(client, pool, [(messages, params) for _, messages, params in jobs])
+    results = burst(client, pool, [(messages, params) for _, messages, params in jobs])
+    return [measurement(reply) for reply, _, _ in results]
 
 
 def elapsed_window(results):
@@ -375,6 +391,7 @@ def elapsed_window(results):
 def decode(client, args, pool):
     rows, bursts, replicas = [], [], []
     lanes = args.lanes
+    previous = scrape(client) if args.scheduler_detail else None
     for rep in range(args.reps):
         work = list(decode_jobs(args, rep, lanes))
         elapsed = 0
@@ -391,6 +408,10 @@ def decode(client, args, pool):
             rep_tokens += total
             bursts.append({'rep': rep + 1, 'clients': len(group), 'wall_s': window,
                            'generated_tokens': total, 'aggregate_tps': ratio(total, window)})
+            if args.scheduler_detail:
+                current = scrape(client)
+                bursts[-1]['prometheus_delta'] = counter_delta(previous, current)
+                previous = current
         replicas.append({'rep': rep + 1, 'wall_s': elapsed, 'generated_tokens': rep_tokens,
                          'aggregate_tps': ratio(rep_tokens, elapsed)})
     duration = sum(item['wall_s'] for item in replicas)
@@ -663,11 +684,13 @@ def run(args):
             prepare_cache(client, args) if args.mode == 'cache' else None)
     with ThreadPoolExecutor(max_workers=args.clients) as pool:
         if args.mode == 'decode':
-            decode_warmup(client, args, pool)
+            initial = scrape(client) if args.scheduler_detail else None
+            warmup = decode_warmup(client, args, pool)
         with sample_hardware(args.gpu_interval) as hardware:
             before = scrape(client)
             if args.mode == 'decode':
                 performance, grading = decode(client, args, pool)
+                performance['excluded_warmup'] = {'requests': warmup, 'prometheus_delta': counter_delta(initial, before)}
             elif args.mode == 'prefill':
                 performance, grading = prefill(client, args, pool, work)
             elif args.mode == 'cache':

@@ -93,6 +93,8 @@ sys.exit(2 if entry.name == 'second' else 0)
         self.assertEqual(prepare.existing_marker(self.state, PROFILES['balanced']).read_text().strip(), candidate)
         self.assertEqual(prepare.existing_marker(self.state, PROFILES['adaptive']).read_text().strip(), original)
         self.assertFalse(prepare.existing_marker(self.state, PROFILES['wide']).exists())
+        self.assertEqual(prepare.marker(self.state, PROFILES['verify']), prepare.marker(self.state, PROFILES['dynamic']))
+        self.assertNotEqual(prepare.marker(self.state, PROFILES['dynamic']), prepare.marker(self.state, CONTROL))
         with patch.object(prepare.bootstrap, 'HYPERFLARE', 'changed'):
             self.assertFalse(prepare.existing_marker(self.state, CONTROL).exists())
 

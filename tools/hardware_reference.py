@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Independent one-token Transformers orchestration with pinned b12x projection arithmetic."""
 from collections import defaultdict
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from statistics import median
 from time import perf_counter
@@ -239,10 +240,10 @@ class _NativeProjections:
                 'Transformers embedding decode/norm, RMS/QK norms, RoPE, eager attention, gating, SwiGLU '
                 'and residuals are not replaced by runtime stages. No paged KV or runtime request state is used.'),
             'centered_norm_shape_control': (
-                'Both forwards use 128-row native decoder projections and one real token. The paired forward '
-                'also pads the four centered layer norms to [128, hidden_size] and selects row zero. '
-                'Q/K, embedding and final norms are unchanged. Timings and same-input comparisons use '
-                'the first forward only.'),
+                'All three forwards use 128-row native decoder projections and one real token. Centered '
+                'norms use a single row, [128, hidden_size] padding with row zero selected, or a fixed '
+                'FP32 addition tree. Q/K, embedding and final norms are unchanged. Timings and same-input '
+                'comparisons use the native single-row norm path only.'),
             'runtime_launches': _launch_comparison(self.launches, runtime),
             'same_input_bf16_projection_native_vs_pinned_micro': summarize_components(self.same_input, minimum_cosine),
             'same_input_qdq_scope': (
@@ -276,7 +277,21 @@ def _launch_comparison(native, runtime):
     return descriptions
 
 
-def first_token(snapshot, token, device, tape, padded_tape, runtime_plans, minimum_cosine):
+@contextmanager
+def stable_norms():
+    """Replace only Glimmer's four centered norms in this isolated eager replay."""
+    from unittest.mock import patch
+    from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerTextCenteredRMSNorm
+    from norm_study import stable_centered_rms_norm
+
+    def forward(module, values):
+        return stable_centered_rms_norm(values, module.weight, module.eps)
+
+    with patch.object(MuseGlimmerTextCenteredRMSNorm, 'forward', forward):
+        yield
+
+
+def first_token(snapshot, token, device, tape, padded_tape, stable_tape, runtime_plans, minimum_cosine):
     """Read checkpoint weights afresh, with no Hyperflare model alive or runtime tensors as inputs."""
     import json
     import torch
@@ -290,7 +305,10 @@ def first_token(snapshot, token, device, tape, padded_tape, runtime_plans, minim
         MuseGlimmerRMSNorm, MuseGlimmerTextDecoderLayer, MuseGlimmerTextRotaryEmbedding,
     )
 
+    from norm_study import CenteredNormStudy
+
     start = perf_counter()
+    study = CenteredNormStudy(padded_rows=_PREFILL_ROWS)
     reader = CheckpointReader(inspect_indexed_checkpoint(snapshot), device)
     cfg = MuseGlimmerConfig.from_dict(json.loads((snapshot / 'config.json').read_text())).text_config
     cfg._attn_implementation = 'eager'
@@ -300,8 +318,8 @@ def first_token(snapshot, token, device, tape, padded_tape, runtime_plans, minim
     inputs = decode_nvfp4(reader.read(embed + '.weight', extent), reader.read(embed + '.weight_scale', extent),
                           reader.read(embed + '.weight_scale_2')).bfloat16()[None]
     hidden = MuseGlimmerRMSNorm(eps=cfg.rms_norm_eps, with_scale=False)(inputs)
-    padded_hidden = hidden
-    for target in (tape, padded_tape):
+    padded_hidden = stable_hidden = hidden
+    for target in (tape, padded_tape, stable_tape):
         target.record(None, 'embedding', inputs[0, 0])
         target.record(None, 'embedding_norm', hidden[0, 0])
     pos = torch.zeros((1, 1), dtype=torch.long, device=device)
@@ -358,12 +376,19 @@ def first_token(snapshot, token, device, tape, padded_tape, runtime_plans, minim
             layer.eval()
             options = dict(attention_mask=masks[layer_type], position_ids=pos,
                            position_embeddings=rotary if cfg.layer_rope_theta[i] else None)
+            names = ('input_layernorm', 'post_attention_layernorm',
+                     'pre_feedforward_layernorm', 'post_feedforward_layernorm')
             native.measure = True
-            with reference_layer(tape, layer, i):
+            with ExitStack() as hooks, reference_layer(tape, layer, i):
+                for name in names:
+                    def observe(module, inputs, output, key=name):
+                        study.observe(i, key, inputs[0], module.weight, module.eps, native_output=output)
+                    hooks.callback(getattr(layer, name).register_forward_hook(observe).remove)
                 hidden = layer(hidden, **options)
             native.measure = False
-            for name in ('input_layernorm', 'post_attention_layernorm',
-                         'pre_feedforward_layernorm', 'post_feedforward_layernorm'):
+            with stable_norms(), reference_layer(stable_tape, layer, i):
+                stable_hidden = layer(stable_hidden, **options)
+            for name in names:
                 setattr(layer, name, PaddedNorm(getattr(layer, name)))
             with reference_layer(padded_tape, layer, i):
                 padded_hidden = layer(padded_hidden, **options)
@@ -383,6 +408,8 @@ def first_token(snapshot, token, device, tape, padded_tape, runtime_plans, minim
 
         logits = finish(hidden, tape, measure=True)
         padded_logits = finish(padded_hidden, padded_tape, measure=False)
+        stable_logits = finish(stable_hidden, stable_tape, measure=False)
         report = native.report(runtime_plans, minimum_cosine)
+        report['centered_norms'] = study.report()
     report['diagnostic_wall_seconds_including_checkpoint_plan_preparation_and_comparisons'] = perf_counter() - start
-    return logits, padded_logits, report
+    return logits, padded_logits, stable_logits, report

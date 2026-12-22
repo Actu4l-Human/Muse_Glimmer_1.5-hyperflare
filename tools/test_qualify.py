@@ -65,6 +65,26 @@ class GradingTests(unittest.TestCase):
 
 
 class QualificationTests(unittest.TestCase):
+    def test_nondefault_sampling_matches_the_request_and_receipt(self):
+        class Endpoint:
+            def chat(self, messages, **parameters):
+                return reply('OK' if parameters['top_k'] == 20 and parameters['top_p'] == 1 else 'wrong')
+
+        case = qualify.Case('exact', 'prompt', 'exact', 'OK')
+        with patch.object(qualify, 'make_cases', return_value=[case]):
+            result = qualify.qualify(Endpoint(), backend='hyperflare', profile='speculative', sizes=[],
+                                     effort='low', tokens=16, reps=1, seed=42, quick=True,
+                                     sampling={'top_k': 20, 'top_p': 1.})
+        self.assertEqual(result['summary']['passed'], 1)
+        self.assertEqual(result['settings']['sampling'], {'temperature': 1., 'top_k': 20, 'top_p': 1.})
+
+    def test_sampling_rejects_unavailable_ranges_and_ignored_options(self):
+        for flags in (['--top-k', '0'], ['--top-k', '65'], ['--top-p', 'nan'], ['--top-p', '0'],
+                      ['--top-p', '1.01'], ['--numerical', '--top-k', '20']):
+            with self.subTest(flags=flags), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as stopped:
+                qualify.main([*flags, '--dry-run'])
+            self.assertEqual(stopped.exception.code, 2)
+
     def test_atem_named_tool_rejects_unexpected_arguments_without_a_server_grammar(self):
         class AtemEndpoint:
             def chat(self, messages, *, tools, tool_choice, **options):

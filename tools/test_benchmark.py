@@ -203,6 +203,35 @@ flare_generated_tokens_total 2
         self.assertEqual(delta['cache_restores'], {'nvme': 3})
         self.assertEqual(delta['reset_or_missing'], ['flare_generated_tokens_total'])
 
+    def test_scheduler_refresh_not_charged_to_all_bursts_or_warmup(self):
+        class LocalClient:
+            backend = 'hyperflare'
+            model = 'local-test'
+            calls = 0
+
+            def check_sampling(self, parameters):
+                pass
+
+            def chat(self, messages, **kwargs):
+                self.calls += 1
+                return fake_reply(n=4) | {'finish': 'length', 'server_prefill_s': .9 if self.calls == 2 else .1}
+
+            def metrics(self):
+                refresh = int(self.calls >= 2)
+                return (f'flare_scheduler_execution_nanoseconds_total{{reason="timing_refresh"}} {refresh * 800000000}\n'
+                        f'flare_scheduler_executions_total{{reason="timing_refresh"}} {refresh}\n'
+                        f'flare_scheduler_executions_total{{reason="private"}} {self.calls}\n'
+                        f'flare_speculative_rounds_total{{batch="1",width="8"}} {self.calls}\n')
+
+        with patch('benchmark.Client', return_value=LocalClient()), patch('benchmark.gpu_sample', return_value={}):
+            perf = benchmark.run(args('--tokens', '4', '--scheduler-detail'))['performance']
+        self.assertEqual(perf['excluded_warmup']['requests'][0]['server_prefill_s'], .1)
+        self.assertEqual(perf['requests'][0]['server_prefill_s'], .9)
+        self.assertEqual(perf['prometheus_delta']['speculative_by_batch_width'][0]['rounds'], 4)
+        self.assertEqual([b['prometheus_delta']['scheduler_by_reason']['timing_refresh']['execution_nanoseconds']
+                          for b in perf['bursts']], [800000000, 0, 0, 0])
+        self.assertNotIn('private', str(perf))
+
     def test_clamp_delta_invalidates_otherwise_successful_measurement(self):
         class LocalClient:
             backend = 'hyperflare'

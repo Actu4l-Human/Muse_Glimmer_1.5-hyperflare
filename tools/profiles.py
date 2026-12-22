@@ -5,6 +5,8 @@ import json
 import os
 
 import bootstrap
+import depth
+import gb10
 from checkpoint import ASSISTANT, MODEL_ID
 from single_user import VARIANTS
 from tuned import INPUTS as TUNED
@@ -34,6 +36,8 @@ class Profile:
         if self.slots == 1:
             # Freeze the heuristic policy across A/Bs instead of racing independent GEMM tactics.
             args.extend(['--speculative-graph-budget', '2', '--autotune-effort', 'off'])
+        if self.experiment == 'verify':
+            args.extend(['--speculative-graph-budget', str(8 + len(depth.WIDTHS) - 2)])
         if not self.drafts:
             return [*args, '--no-mtp']
         args.extend(['--mtp-draft-tokens', str(self.drafts), '--no-mtp-adaptive-verification'])
@@ -42,6 +46,10 @@ class Profile:
         return args
 
     def exporter(self):
+        if self.experiment in gb10.OVERLAYS:
+            return gb10
+        if self.experiment in depth.INPUTS:
+            return depth
         if self.experiment in TUNED:
             import tuned
             return tuned
@@ -63,6 +71,9 @@ CONTROL = Profile()
 PROFILES = {
     'control': CONTROL,
     'adaptive': Profile(adaptive=True),
+    'verify': Profile(experiment='verify'),
+    'dynamic': Profile(experiment='verify', adaptive=True),
+    'hidden': Profile(experiment='hidden'),
     'fixed32': Profile(rows=32),
     'balanced': Profile(rows=32, adaptive=True),
     'fixed64': Profile(rows=64),
@@ -75,5 +86,6 @@ PROFILES = {
     'splitk': Profile(experiment='splitk'),
     'fp8': Profile(experiment='fp8'),
     **{name: Profile(experiment=name) for name in TUNED},
+    **{name: Profile(experiment=name) for name in gb10.OVERLAYS},
     **{name: Profile(chunk=256, experiment=name) for name in VARIANTS},
 }

@@ -199,6 +199,7 @@ class FittingTests(unittest.TestCase):
         self.assertEqual((train['positions'], validation['positions'], validation['answer_positions']), (8, 4, 2))
         self.assertLess(train['base_replay']['mean_total_variation_from_captured_proposal'], 1e-6)
         self.assertGreater(validation['selected']['answer_weighted_overlap'], validation['base']['answer_weighted_overlap'])
+        self.assertTrue(validation['improved_over_base'])
         self.assertEqual(validation['selected'], max(validation['by_epoch'], key=lambda row: row['answer_weighted_overlap']))
 
         held_out = examples.split(1)[1]

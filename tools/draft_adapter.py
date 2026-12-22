@@ -271,7 +271,8 @@ def fit(examples, train_prompts):
     with torch.no_grad():
         metrics['training']['selected'] = _evaluate(_fold(base, *best), train)
     metrics['validation']['selected'] = history[best_epoch - 1]
-    metrics['validation']['improved_over_base'] = best_score > metrics['validation']['base']['answer_weighted_overlap']
+    # Compare both matrices under identical replay arithmetic, not live vs replay.
+    metrics['validation']['improved_over_base'] = best_score > metrics['validation']['base_replay']['answer_weighted_overlap']
     metrics['validation']['by_epoch'] = history
     return _serialize(best), metrics
 

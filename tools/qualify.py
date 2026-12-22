@@ -14,6 +14,7 @@ from checkpoint import TARGET
 from client import Client, ClientError, EFFORTS, safe_row
 from numerical import NUMERICAL_MODES, TARGET_PROFILES
 from receipts import write_receipt
+import sampling_policy
 
 
 SUITE = 'glimmer-behavior-v2'
@@ -339,7 +340,8 @@ def summarize(rows):
                 'total': len(rows), 'failed': sum(not row['passed'] for row in rows)}
 
 
-def qualify(client, *, backend, profile, sizes, effort, tokens, reps, seed, quick):
+def qualify(client, *, backend, profile, sizes, effort, tokens, reps, seed, quick, sampling=None):
+    policy = SAMPLING | (sampling or {})
     rows = []
     for rep in range(reps):
         trial_seed = (seed + rep) % (1 << 32)
@@ -359,7 +361,7 @@ def qualify(client, *, backend, profile, sizes, effort, tokens, reps, seed, quic
             else:
                 messages, options = user_message(case.prompt), case.options
             try:
-                reply = client.chat(messages, effort=effort, max_tokens=tokens, seed=trial_seed, **SAMPLING,
+                reply = client.chat(messages, effort=effort, max_tokens=tokens, seed=trial_seed, **policy,
                                     **options)
             except ClientError:
                 rows.append(row | {'error': 'chat_request'})
@@ -376,7 +378,7 @@ def qualify(client, *, backend, profile, sizes, effort, tokens, reps, seed, quic
     return {'suite': SUITE, 'checkpoint_revision_expected': TARGET.revision, 'served_checkpoint_verified': False,
             'backend': backend, 'operator_profile': profile, 'served_execution_mode_verified': False,
             'settings': {'sizes': list(sizes), 'effort': effort, 'tokens': tokens, 'reps': reps,
-                         'seed': seed, 'quick': quick, 'sampling': SAMPLING},
+                         'seed': seed, 'quick': quick, 'sampling': policy},
             'skipped': ['named-tool', 'schema'] if backend == 'sglang' else [],
             'summary': summarize(rows), 'retrieval_positions': {
                 'attempted': len(retrieval),
@@ -465,6 +467,7 @@ def main(argv=None):
     p.add_argument('--quick', action='store_true', help='small suite with 512-token retrieval by default')
     p.add_argument('--sizes', type=parse_sizes, help='comma-separated prepared prompt-token budgets')
     p.add_argument('--effort', choices=EFFORTS, default='low')
+    sampling_policy.add_arguments(p)
     p.add_argument('--tokens', type=positive, default=512, help='generation limit per trial')
     p.add_argument('--reps', type=positive, default=1)
     p.add_argument('--seed', type=int, default=42)
@@ -474,6 +477,9 @@ def main(argv=None):
     p.add_argument('--receipt', type=Path, help='write a private JSON receipt; refuses overwrite')
     p.add_argument('--dry-run', action='store_true', help='describe the selected mode without writing or running it')
     args = p.parse_args(argv)
+    sampling = sampling_policy.parameters(p, args)
+    if sampling and (args.numerical or args.compare):
+        p.error('sampling options require behavioral qualification')
     sizes = args.sizes or (QUICK_SIZES if args.quick else DEFAULT_SIZES)
     if args.numerical_mode and not args.numerical:
         p.error('--numerical-mode requires --numerical')
@@ -503,8 +509,10 @@ def main(argv=None):
             failed = not report['passed']
         else:
             endpoint = Client(port=args.port, backend=args.backend)
+            if sampling:
+                endpoint.check_sampling(SAMPLING | sampling)
             report = qualify(endpoint, backend=args.backend, profile=args.profile, sizes=sizes, effort=args.effort,
-                             tokens=args.tokens, reps=args.reps, seed=args.seed, quick=args.quick)
+                             tokens=args.tokens, reps=args.reps, seed=args.seed, quick=args.quick, sampling=sampling)
             failed = report['summary']['failed'] > 0
         if args.receipt:
             write_receipt(args.receipt, report)

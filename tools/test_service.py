@@ -153,6 +153,31 @@ class ServiceTests(unittest.TestCase):
         with self.assertRaises(ConnectionRefusedError):
             self.health()
 
+    def test_adaptive_short_proposals_require_the_complete_signed_ladder(self):
+        from prepare import marker
+        from profiles import PROFILES
+
+        profile = PROFILES['dynamic']
+        root = profile.exporter().core_cache(profile.experiment, self.state)
+        root.mkdir(parents=True)
+        core = root / 'model.safetensors'
+        report = json.loads(self.core('old').read_text())
+        report['model']['prefill_chunk_size'] = 2048
+        report['speculation'] = {'fixed_width': 16, 'token_capacity': 16, 'widths': [1, 16]}
+        core.write_text(json.dumps(report))
+        marker(self.state, profile).write_text(str(core))
+        result = self.launch('start', '--profile', 'dynamic', FLARE_CORE='', PARALLEL='1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('signed graph settings', result.stderr)
+        self.assertFalse((self.state / 'service.json').exists())
+
+    def test_runtime_trial_cannot_use_managed_binary_or_silently_prepare(self):
+        for overrides in (dict(FLARE_BIN=''), dict(PREPARE='auto')):
+            result = self.launch('scripts/benchmark-matrix', '--runtime', '0.7.8', '--dry-run',
+                                 FLARE_CORE='', **overrides)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('explicit FLARE_BIN and PREPARE=0', result.stderr)
+
     def test_wrong_verification_rows_cannot_displace_live_server(self):
         from prepare import marker
         from profiles import PROFILES

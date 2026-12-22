@@ -20,7 +20,7 @@ from receipts import write_receipt
 MIN_COSINE = 0.99
 NUMERICAL_MODES = ('short', 'long', 'both', 'trace')
 # The window-only and draft experiments don't run on target-only forwards.
-TARGET_PROFILES = ('control', 'swiglu', 'norm-rope', 'fused')
+TARGET_PROFILES = ('control', 'swiglu', 'norm-rope', 'fused', 'stable')
 EXECUTION_MODE = 'target_only_tp1_bf16_kv_uncompiled_forwards'
 
 
@@ -303,7 +303,7 @@ def compare_logits(name, position, candidate, baseline):
     return row
 
 
-def run_mode(snapshot, config, tokenizer, mode):
+def run_mode(snapshot, config, tokenizer, mode, *, stable=False):
     import torch
     from hyperflare_recipes.recipes.muse_glimmer.bootstrap import prepare, PreparationConfig, RECIPE
 
@@ -330,7 +330,9 @@ def run_mode(snapshot, config, tokenizer, mode):
         opts = PreparationConfig(parameters=params, context=65536, snapshot_budget_bytes=256 << 20,
                                  kernel_cache=config.directory('kernel_cache'), headroom_bytes=10 << 30,
                                  kv_cache_dtype='bf16')
-        with prepare(snapshot, opts) as model:
+        # Never install the candidate arithmetic around the independent reference.
+        from hardware_reference import stable_norms
+        with stable_norms() if stable else nullcontext(), prepare(snapshot, opts) as model:
             whole, observed = observe(model, tokens, single, steps, trace=trace)
             if trace is not None:
                 from hardware_reference import runtime_projection_plans
@@ -351,12 +353,12 @@ def run_mode(snapshot, config, tokenizer, mode):
             from triton.errors import TritonError
 
             torch.cuda.empty_cache()
-            tape, padded_tape = FirstRow(), FirstRow()
+            tape, padded_tape, stable_tape = FirstRow(), FirstRow(), FirstRow()
             try:
-                logits, padded_logits, diagnostics = first_token(
-                    snapshot, tokens[0], torch.device('cuda'), tape, padded_tape, plans, MIN_COSINE)
-                tape.checked_rows(trace.layer_types)
-                padded_tape.checked_rows(trace.layer_types)
+                logits, padded_logits, stable_logits, diagnostics = first_token(
+                    snapshot, tokens[0], torch.device('cuda'), tape, padded_tape, stable_tape, plans, MIN_COSINE)
+                for captured in (tape, padded_tape, stable_tape):
+                    captured.checked_rows(trace.layer_types)
             except (ImportError, OSError, RuntimeError, ValueError, FlareError, TritonError) as error:
                 trace.hardware['error'] = type(error).__name__
                 print(f'hardware-reference diagnostic: {error}', file=sys.stderr)
@@ -365,6 +367,8 @@ def run_mode(snapshot, config, tokenizer, mode):
                 trace.logits[trace.REFERENCE_HARDWARE] = logits
                 trace.tapes[trace.REFERENCE_PADDED_NORMS] = padded_tape
                 trace.logits[trace.REFERENCE_PADDED_NORMS] = padded_logits
+                trace.tapes[trace.REFERENCE_STABLE_NORMS] = stable_tape
+                trace.logits[trace.REFERENCE_STABLE_NORMS] = stable_logits
                 trace.hardware.update(diagnostics)
     step_path = 'chunked_prefill' if long else 'incremental_decode'
     final = len(tokens)
@@ -416,7 +420,8 @@ def main(argv=None):
         verified_view(TARGET, Path(os.environ['HF_CACHE']) / 'hub', snapshot, ignition)
         report['checkpoint_verified'] = True
         stage = 'exporter_gpu_initialization'
-        with gpu_config(state, args.profile) as config:
+        stable = args.profile == 'stable'
+        with gpu_config(state, 'control' if stable else args.profile) as config:
             import torch
             from tokenizers import Tokenizer
 
@@ -427,7 +432,7 @@ def main(argv=None):
                 print(f'Running {mode} numerical qualification on GPU 0 ({args.profile}, {EXECUTION_MODE})',
                       file=sys.stderr, flush=True)
                 try:
-                    report['runs'].append(run_mode(snapshot, config, tokenizer, mode))
+                    report['runs'].append(run_mode(snapshot, config, tokenizer, mode, stable=stable))
                 except handled as error:
                     report['runs'].append({'mode': mode, 'passed': False, 'error': type(error).__name__})
                     print(f'numerical qualification ({stage}): {error}', file=sys.stderr)

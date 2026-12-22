@@ -32,7 +32,9 @@ Use `./start.sh --profile NAME` or `FLARE_PROFILE=NAME`. To change exports, stop
 | `prefill4k` / `prefill8k` | 15 | 16 | fixed | 4096 / 8192 |
 | `native` | none | — | non-speculative | 2048 |
 | `pdl` / `splitk` / `fp8` | 15 | 16 | fixed, experimental | 2048 |
-| `tuned-window` / `projection` / `distilled` | 15 | 16 | fixed, control geometry | 2048 |
+| `tuned-window` / `projection` / `distilled` / `hidden` | 15 | 16 | fixed, control geometry | 2048 |
+| `verify` / `dynamic` | up to 15 | 16 | fixed / adaptive, extra single-request widths | 2048 |
+| `tree` / `w4a16` / `attn-kv` / `sampling` | up to 15 | 16 | separate experiments, control geometry | 2048 |
 | `solo` / `swiglu` / `window` / `norm-rope` / `fused` | 15 | 16 | fixed, one slot | 256 |
 | `calibrated` / `selector` | 15 | 16 | fixed, one slot, draft-only changes | 256 |
 
@@ -69,11 +71,53 @@ These three opt-in exports keep the original four slots, prefill sizes, BF16 KV 
 ```sh
 # Stop serving first. Use a fresh path for each receipt.
 scripts/projections.sh --receipt work/projections.json
+scripts/projections.sh --profile w4a16 --receipt work/w4a16.json
 scripts/prepare.sh --profile tuned-window
 scripts/prepare.sh --profile projection
 scripts/prepare.sh --profile distilled
 PARALLEL=1 PREPARE=0 scripts/benchmark-matrix.sh --clients 1 --tokens 128 --reps 3 \
   --profiles control,tuned-window,projection,distilled,control
+```
+
+### Verification width and assistant projection
+
+For one user, `verify` was about **2% faster** than `control` at both lengths in the [verification-width trial](BENCHMARKS.md#single-user-verification-and-assistant-results) and 1–2% faster in the [later comparison](BENCHMARKS.md#signed-single-user-results). It had the same one exact-value miss as `control` in the earlier trial; independent numerical parity remains open. Keep the default for normal use. To try the prepared export with serving stopped:
+
+```sh
+HF_HUB_OFFLINE=1 PREPARE=0 PARALLEL=1 ./start.sh --profile verify --no-scheduler-cost-cache
+```
+
+`verify` combines the compact 16-row projections, BF16 SwiGLU packing and live-window staging. It retains the original packed verification ladder and adds one-request graphs with 3 and 7 proposals (4 and 8 rows including the target token). `dynamic` uses **the same signed export** with Helios adaptive verification. It does not force a short round or replace the target sampler. `hidden` is a separate control-geometry export: a rank-four residual is folded into the assistant selector's BF16 hidden projection, not the target, codebooks or downloaded weights.
+
+```sh
+# Stop serving. Only two additional exports are needed for all three profiles.
+scripts/prepare.sh --profile verify
+scripts/prepare.sh --profile hidden
+PARALLEL=1 PREPARE=0 scripts/benchmark-matrix.sh --clients 1 --tokens 128 --reps 2 \
+  --profiles control,verify,dynamic,hidden,control --scheduler-detail --no-scheduler-cost-cache
+```
+
+`--scheduler-detail` reads counters between decode bursts, outside their timers. Look at `performance.excluded_warmup`, then each burst's `prometheus_delta`: compare `scheduler_by_reason` and the actual `speculative_by_batch_width` counts. Width is graph capacity, not accepted length. `--no-scheduler-cost-cache` is also available on `./start.sh`; it disables reading and writing saved graph costs for that launch, not in-process learning or KV reuse. It does not delete saved timings.
+
+The matrix alone can try [Flare 0.7.8](https://github.com/NVIDIA/hyperflare-inference/releases/tag/v0.7.8) with `--runtime 0.7.8`, `PREPARE=0` and `FLARE_BIN` pointing at an absolute, separately verified executable. Use the official Linux ARM64 archive (SHA256 `f7b773b5c28d26ab6cf3bef252b32572799f17ebad4dc5d2ef3c673c8e1d59b3`). The normal launcher, exporter and managed binary remain pinned to 0.7.7. Do not set the trial binary in `.env`.
+
+### GB10 verification and sampling trials
+
+These opt-in profiles keep the pinned runtime, target, assistant, BF16 KV and four-slot geometry. Each requires its **own signed export**. Use one active request to exercise the specialized verification paths. The experiments do not stack: for example, `tree` does not include the `verify` optimizations or adjustable sampling.
+
+**Keep `control` for general use.** In the [crossed GB10 trials](BENCHMARKS.md#signed-single-user-results), `tree` averaged 5.69% more throughput at 320 tokens, but the gain reversed in one seed group. Avoid `tree` for constrained JSON: median latency rose from 1.63 to 9.91 seconds and two of five exact-value checks failed. Neither `w4a16` nor `attn-kv` improved overall throughput. Use `sampling` only if you need a different sampling policy.
+
+- `tree` uses up to four of the 16 rows for alternate continuations. On a primary rejection it couples the alternate with a draw from the target residual. A matching leaf can emit one extra token. The target attends to ancestors and the current node, and only the selected path is committed. Penalties disable branching. This export uses synchronous grammar delivery: constrained requests run one token at a time because masks for the primary chain cannot authorize an alternate continuation. Other graph shapes use chain verification. Compare emitted tokens **per round**, not accepted/advertised drafts: the denominator counts the primary chain, not all evaluated nodes.
+- `w4a16` specializes the existing 16-row W4A16 attention projections, including matching assistant output projections. It does not convert the MLPs or the whole model to W4A16.
+- `attn-kv` fuses Q/K normalization with rotary sliding-window staging or position-free global KV writes. It retains the native attention and gate.
+- `sampling` lets requests set `top_k` from **1 to 64** and `top_p` from **0.01 to 1**. Defaults remain 64 and 0.95, temperature 1. The native sampler retains ties at the cutoff. This is a **policy change**, not a kernel speedup. Use `--top-k` and `--top-p` with the benchmark or behavioral qualification tools. The matrix rejects non-default values for other profiles; the client checks the advertised ranges before sending a request.
+
+```sh
+# With serving stopped, prepare only the profile(s) under test.
+HF_HUB_OFFLINE=1 scripts/prepare.sh --profile sampling
+PARALLEL=1 PREPARE=0 scripts/benchmark-matrix.sh --profiles sampling --clients 1 \
+  --modes decode,quality --tokens 128 --sizes 1024,8192 --answer-tokens 1024 \
+  --top-k 20 --top-p 1 --scheduler-detail --no-scheduler-cost-cache
 ```
 
 ### Single-user experiments
@@ -106,7 +150,7 @@ Use [Meta's recommended sampling](https://huggingface.co/meta-models/Muse-Glimme
 | Coding | `high` | 8192 |
 | Complex analysis | `xhigh` | 16384 |
 
-These are test presets, not guaranteed optima. The template defaults to `xhigh` if omitted. `max_tokens` includes reasoning; `low` is not thinking-off. Don't rely on `thinking_token_budget` with this recipe's recipient headers on Flare 0.7.7. Distinguish a length stop with empty content from an incorrect answer.
+These are test presets, not guaranteed optima. The template defaults to `xhigh` if omitted. `max_tokens` includes reasoning; `low` is not thinking-off. Both Flare 0.7.7 and 0.7.8 [rejected an explicit `thinking_token_budget`](BENCHMARKS.md#runtime-and-public-prompt-comparisons) with this recipe's recipient headers. Set `reasoning_effort` and allow space for the answer. A length stop with empty content can mean the model spent the entire allowance on reasoning.
 
 ## Measurement and qualification
 
@@ -140,19 +184,25 @@ In Hyperflare prefill, cache and reasoning runs, `token_first_s` times the first
 
 Run one GPU job at a time, with serving stopped. Use new output paths. `study.sh` and numerical checks require the pinned local exporter and verified snapshots; they do not time a signed server. `profile.sh` requires Nsight Systems, a prebuilt, already trusted managed core, and anonymous loopback access. Keep traces private: they contain system paths and process metadata. Never benchmark throughput under the profiler.
 
+- `scripts/study.sh --profile tree --tokens 128 --receipt work/tree-paths.json` counts reroutes and replays the first selected leaf of each prompt as a linear path through the same decoder. It checks logits and compares the committed and untouched target KV rows across all layers. This checks path handling, not equivalence to an independent attention implementation.
+- `scripts/precision.sh --receipt work/precision.json` compares native packed activations and same-input projections to software NVFP4 rounding and FP64 accumulation, then compares first-position logits. A completed diagnostic is not a passed numerical qualification. See `logits.unchanged_strict_position_check` in the receipt.
+
 ```sh
 scripts/qualify.sh --numerical --numerical-mode trace --receipt work/first-row.json
+scripts/qualify.sh --numerical --numerical-profile stable --receipt work/stable-numerical.json
 scripts/qualify.sh --numerical --numerical-profile swiglu --receipt work/swiglu-numerical.json
 scripts/study.sh --profile solo --tokens 128 --reps 2 --receipt work/solo-depth.json
 scripts/study.sh --profile selector --tokens 128 --reps 2 --receipt work/selector-depth.json
 scripts/study.sh --profile solo --distill work/fit.json --receipt work/training.json --tokens 128 --reps 2
 scripts/study.sh --profile distilled --receipt work/distilled-depth.json --tokens 128 --reps 2
+scripts/study.sh --profile solo --fit-hidden work/hidden-fit.json --receipt work/hidden-training.json --tokens 128 --reps 2
+scripts/study.sh --profile hidden --receipt work/hidden-depth.json --tokens 128 --reps 2
 scripts/profile.sh control work/control-trace
 ```
 
-`trace` keeps the strict short gate and writes first-row comparisons for all 52 layers, one- and five-token references, an alternate activation-scaling calculation, prefill and forced position-zero decode. It also runs two one-token Transformers forwards with SM121 b12x projections, varying only the row count of the four centered layer norms. It compares activation bytes and projection outputs on identical inputs and records plan metadata and CUDA-event timings. These paths share GPU kernel implementations with the runtime, not runtime buffers or outputs. Their results are diagnostic, **not** a replacement for the independent reference. `--numerical-profile` also accepts `norm-rope` and `fused` for ordinary short/long checks. The verify-only window kernel and draft changes require speculative runs.
+`trace` keeps the strict short gate and writes first-row comparisons for all 52 layers, one- and five-token references, an alternate activation-scaling calculation, prefill and forced position-zero decode. It also runs three one-token Transformers forwards with SM121 b12x projections, comparing centered RMSNorm on one row, padded rows and a fixed FP32 addition tree. The same-input study separates the reduction from scaling and casting against FP64. The trace compares activation bytes and projection outputs on identical inputs and records plan metadata and CUDA-event timings. `--numerical-profile stable` separately tests that tree on the uncompiled target without changing the Transformers reference. These paths share GPU kernel implementations with the runtime, not runtime buffers or outputs. Their results are diagnostic, **not** a replacement for the independent reference. `--numerical-profile` also accepts `norm-rope` and `fused` for ordinary short/long checks. The verify-only window kernel and draft changes require speculative runs.
 
-`--distill` uses 64 synthetic training tasks and selects an epoch on 16 disjoint validation tasks. It learns only from reached shortlist decisions and gives visible-answer decisions four times the weight. Validation overlap measures the fit on the original assistant's trajectories, not the acceptance rate when serving. Use `--profile distilled` for fresh eager rounds and the signed matrix for throughput and quality.
+`--distill` (successor table) and `--fit-hidden` (selector projection) use 64 synthetic training tasks and select an epoch on 16 disjoint validation tasks. Both learn only from reached shortlist decisions and give visible-answer decisions four times the weight. A fit writes a new artifact, never installs it. `--profile distilled` and `--profile hidden` use the revision-bound factors in `tools/distilled.json` and `tools/hidden.json` for fresh eager rounds. Use the signed matrix for throughput and quality. Validation overlap measures the original assistant's trajectories, not served acceptance. `proposal_costs` compares filtered proposal confidence with acceptance at reached positions and estimates break-even round cost for shorter prefixes of the **same** proposals; it does not measure latency or simulate a new trajectory.
 
 `study.sh` follows full 15-proposal rounds until it reaches the token budget. `depth` conditions each position on reaching it. `phase` groups rounds by the recipient at round start; `reached_by_phase` attributes each decision to the committed header immediately before it. `survival` is a cumulative probability from the verifier, not an acceptance count. Use `--profile calibrated` for the temperature trial. Adding `--fit work/adapter.json` to the `solo` study reproduces the fit separately; it never installs the result. The exports use the reviewed, revision-bound `tools/selector.json`. `graphs.json` from `profile.sh` groups replay spans by graph, including startup and warmup; summed kernel durations can overlap.
 

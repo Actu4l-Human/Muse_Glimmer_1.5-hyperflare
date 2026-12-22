@@ -34,6 +34,20 @@ class StudyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 draft_study.summarize(invalid)
 
+    def test_shorter_round_counts_bonus_token_and_excludes_unreached_confidence(self):
+        costs = draft_study.proposal_costs([
+            dict(accepted=0, confidence=[1.] + [.33] * 14, overlap=[.3] * 15),
+            dict(accepted=5, confidence=[.98] * 5 + [.5] * 10, overlap=[.8] * 15),
+            dict(accepted=15, confidence=[.9] * 15, overlap=[.7] * 15),
+        ])
+        short, medium, full = costs['prefix_cuts']
+        self.assertEqual(short['mean_emitted'], (1 + 4 + 4) / 3)
+        self.assertEqual(medium['break_even_round_cost_fraction'], (1 + 6 + 8) / (1 + 6 + 16))
+        self.assertEqual(full['mean_emitted'], 23 / 3)
+        lower, upper = costs['top_probability_bins']
+        self.assertEqual((lower['lower_tenth'], lower['reached'], lower['acceptance']), (5, 1, 0.))
+        self.assertEqual((upper['lower_tenth'], upper['reached'], upper['acceptance']), (9, 21, 20 / 21))
+
     def test_proposals_follow_committed_recipient_changes(self):
         class Decoder:
             def decode(self, ids, **kwargs):

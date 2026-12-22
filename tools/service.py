@@ -25,6 +25,7 @@ import time
 import tomllib
 
 import bootstrap
+import depth
 from checkpoint import MODEL_ID, TARGET
 from prepare import config_path, configure, existing_marker, prepare
 from profiles import PROFILES
@@ -66,6 +67,8 @@ def options(action, argv):
         parser.add_argument('--parallel', default=env.get('PARALLEL'), help='concurrent requests (up to profile capacity)')
         parser.add_argument('--context', default=env.get('CONTEXT', '1114112'), help='shared KV pool in tokens')
         parser.add_argument('--foreground', action='store_true', help='stay attached to Flare')
+        parser.add_argument('--no-scheduler-cost-cache', action='store_true',
+                            help='do not read or write persistent graph timings for this launch')
     parser.add_argument('--dry-run', action='store_true', help='print the plan without writing or starting anything')
     args = parser.parse_args(argv)
     args.action = action
@@ -109,6 +112,7 @@ def options(action, argv):
         if args.stop_timeout <= 5:
             raise LaunchError('STOP_TIMEOUT must exceed the 5s disk cache drain')
     args.managed = not env.get('FLARE_BIN')
+    args.runtime_version = bootstrap.VERSION
     args.binary = env.get('FLARE_BIN') or str(bootstrap.TOOLS / 'flare/flare')
     args.trust_store = env.get('FLARE_TRUST_STORE') or str(state / 'trust.toml')
     args.key_file = env.get('FLARE_API_KEY_FILE')
@@ -183,6 +187,8 @@ def commands(args, core):
            '--kv-cache-limit', str(args.context), '--prefix-cache-memory', args.memory, '--prefix-cache-disk-limit', args.disk]
     if args.disk != '0':
         run.extend(['--prefix-cache-disk', str(args.cache_dir), '--prefix-cache-drain-on-shutdown=5s'])
+    if args.no_scheduler_cost_cache:
+        run.append('--no-scheduler-cost-cache')
     if args.profile.adaptive:
         run.append('--mtp-adaptive-verification')
     if os.environ['HF_HUB_OFFLINE'] == '1':
@@ -431,8 +437,8 @@ def start(args, state, record, active, lock_fd, *, trace=False):
     env = {k: os.environ[k] for k in ('HOME', 'PATH', 'LD_LIBRARY_PATH', 'CUDA_VISIBLE_DEVICES', 'TERM', 'LANG')
            if k in os.environ}
     version = subprocess.check_output([args.binary, '--version'], env=env, timeout=args.inspect_timeout).strip()
-    if version != f'flare {bootstrap.VERSION}'.encode():
-        raise LaunchError(f'expected Flare {bootstrap.VERSION}; unset FLARE_BIN to use the pinned runtime')
+    if version != f'flare {args.runtime_version}'.encode():
+        raise LaunchError(f'expected Flare {args.runtime_version}; check FLARE_BIN or use the pinned runtime')
     if core is None:
         core = prepare(state, args.profile, lock_fd=lock_fd)
     if args.checkpoint_work != 5:
@@ -453,6 +459,7 @@ def start(args, state, record, active, lock_fd, *, trace=False):
         spec = report.get('speculation') or {}
         profile = args.profile
         if (model['max_active'] != profile.slots or model.get('prefill_chunk_size') != profile.chunk
+                or (profile.experiment == 'verify' and spec.get('widths') != list(depth.WIDTHS))
                 or (profile.drafts and (spec.get('fixed_width') != profile.drafts + 1
                                         or spec.get('token_capacity') != profile.rows))
                 or (not profile.drafts and spec.get('widths'))):

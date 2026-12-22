@@ -1,53 +1,12 @@
 """Compare signed-control and GB10 W4A16 Glimmer attention projections on GPU 0."""
-import argparse
-from contextlib import contextmanager
 from dataclasses import replace
-from pathlib import Path
-import os
 import random
 from statistics import median
-import sys
-import tempfile
 
-import bootstrap
-from checkpoint import MODEL_ID, TARGET, verified_view
-import experimental
 import gb10_w4a16 as gb10
-from prepare import configure
-from receipts import write_receipt
-import service
 
 
 STOCK = 'gemm.blockscaled.nvfp4_tc_gemv'
-
-
-@contextmanager
-def _gpu_config(state):
-    site = experimental._managed_site()
-    configure(state)
-    if 'b12x' in sys.modules or 'hyperflare_recipes' in sys.modules:
-        raise RuntimeError('stage GB10 W4A16 before importing b12x or the recipe')
-    cache = state / 'kernels' / 'diagnostic' / 'w4a16'
-    experimental._private_directory(state, cache, create=True)
-    os.environ['XDG_CACHE_HOME'] = str(cache / 'xdg')
-    with tempfile.TemporaryDirectory(dir=state, prefix='.diagnostic-w4a16-') as temporary:
-        gb10.build(site, Path(temporary))
-        sys.path.insert(0, temporary)
-        try:
-            from ignition.cli.config import Configuration
-            from ignition.cli import environment
-            from ignition.planning import discover_gpus
-
-            config = Configuration.load(state / 'glimmer.toml')
-            config.values['paths']['kernel_cache'] = str(cache)
-            gpu = next((g for g in discover_gpus() if g.index == 0 and g.capability == (12, 1)), None)
-            if gpu is None:
-                raise RuntimeError('GPU 0 must be the project SM121 device')
-            # Match the signed control (PDL is off), even in a non-sanitized shell.
-            environment.apply(config, (gpu,), b12x={'B12X_NVFP4_TC_GEMV_PDL': '0'})
-            yield
-        finally:
-            sys.path.remove(temporary)
 
 
 def _capture(weight, source, *, exact, expect_candidate, compile_graph):
@@ -202,7 +161,7 @@ def _race(weight, seed, trials, flush, *, compile_graph, edge='exact16'):
     return report
 
 
-def study(snapshot, trials, *, compile_graph):
+def study(snapshot, trials=21):
     import torch
     from hyperflare_recipes.components.parallel import TensorParallelShard
     from hyperflare_recipes.recipes.muse_glimmer.weights import GlimmerLoader, ModelConfig, PREFIX
@@ -234,38 +193,7 @@ def study(snapshot, trials, *, compile_graph):
         for seed, (name, weight, expected) in enumerate(projections, 9187):
             if (weight.in_features, weight.out_features) != expected or expected not in gb10.SPLITS:
                 raise RuntimeError(f'{name} does not match the pinned TP1 Glimmer geometry')
-            results[name] = {'exact16': _race(weight, seed, trials, flush, compile_graph=compile_graph)}
+            results[name] = {'exact16': _race(weight, seed, trials, flush, compile_graph=True)}
         for edge in ('rows15', 'strided', 'reciprocal'):
             results['attention_output'][edge] = _race(output, 9188, trials, flush, compile_graph=False, edge=edge)
     return results
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--receipt', required=True, type=Path)
-    parser.add_argument('--trials', type=int, default=21)
-    parser.add_argument('--compile', action='store_true', help='also require fullgraph Inductor execution for M16')
-    args = parser.parse_args()
-    if args.trials < 1:
-        parser.error('--trials must be positive')
-    if os.environ.get('HF_HUB_OFFLINE') != '1' or not all(os.environ.get(k) for k in ('STATE_DIR', 'HF_CACHE')):
-        parser.error('use managed Python with HF_HUB_OFFLINE=1, STATE_DIR and HF_CACHE')
-    state, hub = Path(os.environ['STATE_DIR']), Path(os.environ['HF_CACHE']) / 'hub'
-    if not state.is_absolute() or not hub.is_absolute():
-        parser.error('STATE_DIR and HF_CACHE must be absolute')
-    with service.locked_state(state), service.owned_process(state / 'service.json') as active:
-        if active:
-            parser.error('stop the managed service first')
-        snapshot = state / MODEL_ID
-        verified_view(TARGET, hub, snapshot, bootstrap.TOOLS / 'exporter/venv/bin/ignition')
-        with _gpu_config(state):
-            results = study(snapshot, args.trials, compile_graph=args.compile)
-    passed = all(case['passed'] for projection in results.values() for case in projection.values())
-    write_receipt(args.receipt, dict(target=TARGET.revision, recipes=bootstrap.RECIPES, layer=0,
-                                    capability=[12, 1], sm_count=48, compiled_inductor=args.compile,
-                                    passed=passed, measurements=results))
-    return int(not passed)
-
-
-if __name__ == '__main__':
-    raise SystemExit(main())

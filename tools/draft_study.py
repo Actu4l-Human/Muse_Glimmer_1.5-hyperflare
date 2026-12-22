@@ -1,6 +1,7 @@
 """Offline DFlash2 acceptance diagnostics and selector distillation on one GB10."""
 import argparse
 from collections import Counter, defaultdict
+from contextlib import nullcontext
 from dataclasses import replace
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import benchmark
 import bootstrap
 from checkpoint import ASSISTANT, MODEL_ID, TARGET, verified_view
 import distillation
+import draft_adapter
 from gpu_diagnostic import gpu_config
 from profiles import PROFILES
 from receipts import write_receipt
@@ -52,6 +54,30 @@ def summarize(rounds):
     return dict(rounds=len(rounds), accepted=accepted, offered=DEPTH * len(rounds),
                 mean_emitted=1 + accepted / len(rounds), accepted_prefix_histogram=counts,
                 all_accepted=counts[-1], depth=depth)
+
+
+def proposal_costs(rounds):
+    """Replay prefix cuts of the same proposal, not a new sampling trajectory."""
+    total = sum(1 + r['accepted'] for r in rounds)
+    cuts = []
+    for width in (4, 8, WIDTH):
+        emitted = sum(min(width, r['accepted'] + 1) for r in rounds)
+        cuts.append(dict(width=width, mean_emitted=emitted / len(rounds),
+                         break_even_round_cost_fraction=emitted / total))
+    # Calibrate the actual post-selector, filtered draft distribution, not
+    # raw unary logits. Never count an unreachable token after a rejection.
+    buckets = defaultdict(Counter)
+    for row in rounds:
+        for j, confidence in enumerate(row['confidence'][:row['accepted'] + 1]):
+            b = buckets[min(int(10 * confidence), 9)]
+            b['reached'] += 1
+            b['confidence'] += confidence
+            b['overlap'] += row['overlap'][j]
+            b['accepted'] += int(j < row['accepted'])
+    return dict(prefix_cuts=cuts, top_probability_bins=[
+        dict(lower_tenth=i, reached=b['reached'], mean_top_probability=b['confidence'] / b['reached'],
+             mean_overlap=b['overlap'] / b['reached'], acceptance=b['accepted'] / b['reached'])
+        for i, b in sorted(buckets.items())])
 
 
 def align_mass(ids, reference_ids, reference_probs):
@@ -160,6 +186,7 @@ def admit(model, forwards, tokens, generation, seed, budget):
 def observe(model, tokens, seed, generation, budget, samples, domain, tokenizer):
     import torch
     from hyperflare_recipes.components import parallel_draft
+    from hyperflare_recipes.components.candidate_selector import PreparedCandidateSelector
     from ignition.components.sampling import RUNNING
     forwards = next(x for x in model.resources if isinstance(x, dict) and ROUND in x)
     spec = forwards[ROUND]
@@ -181,9 +208,19 @@ def observe(model, tokens, seed, generation, budget, samples, domain, tokenizer)
         captured['support'] = qids[0], q[0], drafts[0], pids[0, :-1], p[0, :-1]
         return original_verify(qids, q, drafts, pids, p, **kwargs)
 
+    hidden_fit = isinstance(samples, draft_adapter.Examples)
+    original_project = PreparedCandidateSelector.prepare_features
+
+    def project(selector, hidden):
+        features = original_project(selector, hidden)
+        if selector is spec.draft.selector:
+            captured['projection'] = hidden, features
+        return features
+
     rows = []
     low_rank = isinstance(samples, distillation.Examples)
-    with patch.object(parallel_draft, 'fused_selector_draft_walk', walk), patch.object(verifier, 'run', verify):
+    projection = patch.object(PreparedCandidateSelector, 'prepare_features', project) if hidden_fit else nullcontext()
+    with projection, patch.object(parallel_draft, 'fused_selector_draft_walk', walk), patch.object(verifier, 'run', verify):
         while len(ids) < budget:
             model.buffers['submission_sequence'].add_(1)
             result = spec.observe()
@@ -201,25 +238,136 @@ def observe(model, tokens, seed, generation, budget, samples, domain, tokenizer)
                 # Include the first rejection, never train on hypothetical continuations after it.
                 n = min(DEPTH, emitted)
                 pred = torch.cat((previous.flatten(), drafts[:-1]))[:n]
-                coded = weights['predecessor'][pred] * features[:n]
-                if low_rank:
-                    samples.record(weights['successor'], coded, unary[:n], shortlist[:n], target[:n],
-                                   align_mass(shortlist[:n], qids[:n], q[:n]))
+                if hidden_fit:
+                    hidden, projected = captured.pop('projection')
+                    offset = 0 if spec.draft.selector_pre_sliced else spec.owner.logit_offset
+                    if projected[0, offset:offset + DEPTH].data_ptr() != features.data_ptr():
+                        raise RuntimeError('draft selector inputs do not align with reached proposals')
+                    samples.record(weights, hidden[0, offset:offset + n], features[:n], pred, unary[:n],
+                                   shortlist[:n], target[:n], align_mass(shortlist[:n], qids[:n], q[:n]))
                 else:
-                    terms = weights['successor'][shortlist[:n]].float() * coded.float().unsqueeze(1)
-                    samples.append((unary[:n].float().clone(), terms, target[:n].clone()))
+                    coded = weights['predecessor'][pred] * features[:n]
+                    if low_rank:
+                        samples.record(weights['successor'], coded, unary[:n], shortlist[:n], target[:n],
+                                       align_mass(shortlist[:n], qids[:n], q[:n]))
+                    else:
+                        terms = weights['successor'][shortlist[:n]].float() * coded.float().unsqueeze(1)
+                        samples.append((unary[:n].float().clone(), terms, target[:n].clone()))
             rows.append(dict(domain=domain, context=len(tokens) + len(ids) - 1, offset=len(ids) - 1,
                              accepted=accepted, overlap=overlap.tolist(), shortlist_mass=target.sum(-1).tolist(),
                              survival=result['acceptance.survival'][0, :DEPTH].tolist()))
+            if samples is None:
+                rows[-1]['confidence'] = q.amax(dim=-1).tolist()
             ids.extend(result['commit.emitted_ids'][0, :emitted].tolist())
     phases = phase_at_positions(tokenizer, ids)
     for row in rows:
         offset = row.pop('offset')
         row['proposal_phases'] = phases[offset:offset + min(DEPTH, row['accepted'] + 1)]
         row['phase'] = phases[offset]
-    if low_rank:
+    if low_rank or hidden_fit:
         samples.finish_prompt([phase == 'answer' for row in rows for phase in row['proposal_phases']])
     return rows
+
+
+def observe_tree(model, tokens, seed, generation, budget):
+    """Count real hedges and replay the first rerouted path of each prompt as a linear chain."""
+    import torch
+    from hyperflare_recipes.components import parallel_draft
+    from hyperflare_recipes.recipes.muse_glimmer.config import PAGE_TOKENS
+    from ignition.components.sampling import RUNNING
+
+    forwards = next(x for x in model.resources if isinstance(x, dict) and ROUND in x)
+    spec = forwards[ROUND]
+    requests = admit(model, forwards, tokens, generation, seed, budget)
+    forwards[f'prefill{PREFILL}']()
+    model.buffers['query_lengths'][0] = WIDTH
+    if int(requests.generated_tokens[0]) != 1 or int(requests.consumed_tokens[0]) != len(tokens):
+        raise RuntimeError('unexpected tree prefill')
+    rows, replay = [], {}
+    route, compact = parallel_draft.finish_tree, parallel_draft.compact_path
+    current = {}
+
+    def trace(m, proposal, primary, limit, *args):
+        acceptance, path = route(m, proposal, primary, limit, *args)
+        current.update(metadata=m, hit=int(acceptance.accepted_drafts[0]) > int(primary.accepted_drafts[0]),
+                       leaves=WIDTH - int(limit[0]))
+        return acceptance, path
+
+    def cache_rows():
+        m, pool = current['metadata'], spec.decoder.pool
+        pos = m.positions
+        pages = m.page_table[0, pos // PAGE_TOKENS]
+        page_slot = pos % PAGE_TOKENS
+        result = []
+        for i in range(pool.config.layers):
+            window = pool.config.attention(i).window
+            index = (m.state_rows[0], pos % window) if window > 0 else (pages, page_slot)
+            for name in ('key', 'value'):
+                result.append(pool.cache(i, name)[index])
+        return torch.stack(result)
+
+    def check_path(path, *args):
+        result = compact(path, *args)
+        if current['hit'] and not replay:
+            # The tree decoder is read-only until commit. Replay the exact same
+            # prefix from the same physical cache, moving the leaf next to its parent.
+            inputs, hidden, logits, auxiliary, records = result
+            m = current['metadata']
+            depth = torch.arange(WIDTH, dtype=torch.int32, device=path.device)
+            linear = replace(m, token_ids=inputs[0], tree_mask=(2 << depth) - 1, tree_depth=depth)
+            other_hidden, other_logits, other_aux, _ = spec.decoder(linear)
+            current.update(before=cache_rows(), expected=torch.stack([v for pair in records for v in pair]),
+                           actual=(hidden, logits, auxiliary), linear=(other_hidden, other_logits, other_aux))
+        return result
+
+    generated = 1
+    with patch.object(parallel_draft, 'finish_tree', trace), patch.object(parallel_draft, 'compact_path', check_path):
+        while generated < budget:
+            current.clear()
+            model.buffers['submission_sequence'].add_(1)
+            result = spec.observe()
+            emitted = int(result['commit.emitted_count'][0])
+            generated += emitted
+            if (not result['acceptance.valid'][0] or emitted != int(result['commit.accepted_drafts'][0]) + 1
+                    or int(requests.status[0]) != RUNNING or int(requests.consumed_tokens[0]) != len(tokens) + generated - 1):
+                raise RuntimeError('invalid or truncated tree commit')
+            rows.append(dict(emitted=emitted, leaves=current['leaves'], hit=current['hit']))
+            if 'before' not in current:
+                continue
+            after = cache_rows().view(torch.int16)
+            expected = current['expected'].view(torch.int16)
+            before = current['before'].view(torch.int16)
+            replay.update(accepted_inputs=emitted, layers=after.shape[0] // 2,
+                          committed_kv_mismatches=int((after[:, :emitted] != expected[:, :emitted]).sum()),
+                          uncommitted_kv_changes=int((after[:, emitted:] != before[:, emitted:]).sum()))
+            for name, actual, linear in zip(('hidden', 'logits', 'auxiliary'), current['actual'], current['linear'], strict=True):
+                a, b = actual[:emitted].float(), linear[:emitted].float()
+                replay[name] = dict(min_cosine=float(torch.nn.functional.cosine_similarity(a, b).min()),
+                                    unequal_values=int((a != b).sum()))
+                if name == 'logits':
+                    replay[name]['top1_disagreements'] = int((a.argmax(-1) != b.argmax(-1)).sum())
+    return rows, replay
+
+
+def tree_report(model, snapshot, tokenizer, workload, args):
+    rounds, replays = [], []
+    for rep in range(args.reps):
+        for i, (domain, messages, settings) in enumerate(benchmark.decode_jobs(workload, rep, 4)):
+            tokens = encode(snapshot, tokenizer, messages)
+            rows, replay = observe_tree(model, tokens, settings['seed'], 100 + rep * 4 + i, args.tokens)
+            rounds.extend(rows)
+            if replay:
+                replays.append(dict(domain=domain, seed=settings['seed'], **replay))
+            print(f"Tree {rep + 1}.{i + 1}: {sum(r['hit'] for r in rows)} reroutes in {len(rows)} rounds", flush=True)
+    evaluation = dict(rounds=len(rounds), mean_emitted=sum(r['emitted'] for r in rounds) / len(rounds),
+                      leaves=sum(r['leaves'] for r in rounds), reroutes=sum(r['hit'] for r in rounds))
+    passed = bool(replays) and all(not r['committed_kv_mismatches'] and not r['uncommitted_kv_changes']
+                                  and not r['logits']['top1_disagreements'] and r['logits']['min_cosine'] >= .99
+                                  for r in replays)
+    return dict(target=TARGET.revision, assistant=ASSISTANT.revision, recipes=bootstrap.RECIPES,
+                profile=args.profile, export_fingerprint=PROFILES[args.profile].fingerprint(),
+                execution='eager_bf16_kv_tp1', minimum_tokens=args.tokens, repetitions=args.reps,
+                evaluation=evaluation, path_replays=replays, passed=passed)
 
 
 def collect(snapshot, assistant, config, args):
@@ -234,13 +382,17 @@ def collect(snapshot, assistant, config, args):
                                 kernel_cache=config.directory('kernel_cache'), headroom_bytes=10 << 30,
                                 draft_snapshot=assistant, kv_cache_dtype='bf16')
     samples = [] if args.fit else None
-    corpus = (*distillation.TRAIN, *distillation.VALIDATION) if args.distill else ()
+    output = args.distill or args.fit_hidden
+    trainer = draft_adapter if args.fit_hidden else distillation
+    corpus = (*distillation.TRAIN, *distillation.VALIDATION) if output else ()
     # A prompt can overshoot the requested budget by at most one full round minus one token.
-    examples = distillation.Examples(len(corpus) * (args.tokens + DEPTH)) if corpus else None
+    examples = trainer.Examples(len(corpus) * (args.tokens + DEPTH)) if corpus else None
     train, validation, evaluation = [], [], []
     workload = benchmark.options(['--clients', '1', '--tokens', str(args.tokens), '--seed', '9187',
                                   '--receipt', str(args.receipt)])
     with torch.no_grad(), prepare(snapshot, options) as model:
+        if args.profile == 'tree':
+            return tree_report(model, snapshot, tokenizer, workload, args)
         if samples is not None:
             for i, prompt in enumerate(TRAIN):
                 tokens = encode(snapshot, tokenizer, benchmark.user(prompt))
@@ -262,7 +414,8 @@ def collect(snapshot, assistant, config, args):
                   profile=args.profile, export_fingerprint=PROFILES[args.profile].fingerprint(),
                   execution='eager_bf16_kv_tp1', minimum_tokens=args.tokens, repetitions=args.reps,
                   policy=dict(temperature=1., top_p=.95, top_k=64, effort='low'),
-                  evaluation=summarize(evaluation), reached_by_phase=proposal_phases(evaluation))
+                  evaluation=summarize(evaluation), reached_by_phase=proposal_phases(evaluation),
+                  proposal_costs=proposal_costs(evaluation))
     for row in evaluation:
         row['context_bin'] = str(row['context'] // 64 * 64)
     for field in ('domain', 'phase', 'context_bin'):
@@ -272,27 +425,28 @@ def collect(snapshot, assistant, config, args):
         report['training'] = dict(prompts=len(TRAIN), **metrics, **summarize(train))
         write_receipt(args.fit, adapter)
     if examples is not None:
-        adapter, metrics = distillation.fit(examples, len(distillation.TRAIN))
+        adapter, metrics = trainer.fit(examples, len(distillation.TRAIN))
         for name, rows in (('training', train), ('validation', validation)):
             metrics[name]['committed_policy'] = summarize(rows)
             metrics[name]['reached_by_phase'] = proposal_phases(rows)
-        report['distillation'] = metrics
-        write_receipt(args.distill, adapter)
+        report['hidden_projection' if args.fit_hidden else 'distillation'] = metrics
+        write_receipt(output, adapter)
     return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--receipt', required=True, type=Path)
-    parser.add_argument('--profile', choices=('solo', 'selector', 'calibrated', 'distilled'), default='solo',
-                        help='evaluate one proposal distribution with the unchanged target')
+    parser.add_argument('--profile', choices=('solo', 'selector', 'calibrated', 'distilled', 'hidden', 'tree'), default='solo',
+                        help='evaluate assistant proposals or replay selected tree paths')
     training = parser.add_mutually_exclusive_group()
     training.add_argument('--fit', type=Path, help='train the legacy diagonal selector JSON file')
     training.add_argument('--distill', type=Path, help='train a low-rank selector with prompt-level validation')
+    training.add_argument('--fit-hidden', type=Path, help='fit the hidden-feature projection with prompt-level validation')
     parser.add_argument('--tokens', type=int, default=128, help='stop after reaching this many tokens in full rounds')
     parser.add_argument('--reps', type=int, default=1)
     args = parser.parse_args()
-    if (args.fit or args.distill) and args.profile != 'solo':
+    if (args.fit or args.distill or args.fit_hidden) and args.profile != 'solo':
         parser.error('training requires the original solo proposal distribution')
     if not 16 <= args.tokens <= 224 or not 1 <= args.reps <= 10:
         parser.error('tokens must be 16..224 and reps 1..10')
@@ -309,6 +463,8 @@ def main():
             report = collect(snapshot, assistant, config, args)
         write_receipt(args.receipt, report)
         print(f"{report['evaluation']['rounds']} evaluation rounds, {report['evaluation']['mean_emitted']:.3f} tokens/round")
+        if not report.get('passed', True):
+            raise SystemExit('tree path replay missing or failed; inspect the receipt')
 
 
 if __name__ == '__main__':

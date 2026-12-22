@@ -28,6 +28,8 @@ VOCABULARY_GRIDS = frozenset((202048 + tile - 1) // tile for tile in (16, 32, 64
 
 
 def region(name, grid_x):
+    if 'GlimmerGB10W4A16Kernel' in name:
+        return 'gb10_w4a16'
     if 'GlimmerK512DenseGemmKernel' in name:
         return 'compact_k512'
     if 'DenseGemmKernel' in name:
@@ -38,6 +40,12 @@ def region(name, grid_x):
         return 'paged_decode'
     if 'PagedKVWrite' in name:
         return 'paged_kv_write'
+    if name in ('_tree_attention', '_merge_tree_partials'):
+        return 'tree_attention'
+    if name in ('_verify_norm_rope_stage', '_verify_norm_paged_write'):
+        return 'fused_attention_kv'
+    if name in ('_plan', '_route'):
+        return 'tree_sampling'
     if name == '_stage_pair':
         return 'live_window'
     if 'window_stage' in name:

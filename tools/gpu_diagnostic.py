@@ -5,7 +5,9 @@ from pathlib import Path
 import sys
 import tempfile
 
+import depth
 import experimental
+import gb10
 from prepare import configure
 import single_user
 import tuned
@@ -20,9 +22,10 @@ def gpu_config(state, profile):
         raise RuntimeError('recipe already imported before diagnostic selection')
     with tempfile.TemporaryDirectory(dir=state, prefix='.diagnostic-') as staging:
         if profile != 'control':
-            if profile in tuned.INPUTS:
-                tuned.identity(profile)
-                tuned.build(profile, site, Path(staging))
+            if profile in gb10.OVERLAYS or profile in tuned.INPUTS or profile in depth.INPUTS:
+                overlay = gb10 if profile in gb10.OVERLAYS else depth if profile in depth.INPUTS else tuned
+                overlay.identity(profile)
+                overlay.build(profile, site, Path(staging))
             else:
                 single_user.build(profile, site / 'hyperflare_recipes', Path(staging) / 'hyperflare_recipes')
             sys.path.insert(0, staging)

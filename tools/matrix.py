@@ -15,6 +15,7 @@ from checkpoint import ASSISTANT, TARGET
 from prepare import configure
 from profiles import MAX_ACTIVE, PROFILES
 from receipts import write_receipt
+import sampling_policy
 import service
 
 
@@ -34,12 +35,25 @@ def parse_args():
     parser.add_argument('--sizes', default='8192,32768,131072', help='prompt lengths for cache, prefill and long-context QA')
     parser.add_argument('--seed', default=9187, type=int)
     parser.add_argument('--quick-quality', action='store_true')
+    sampling_policy.add_arguments(parser)
+    parser.add_argument('--scheduler-detail', action='store_true', help='collect additional per-burst decode counters')
+    parser.add_argument('--no-scheduler-cost-cache', action='store_true',
+                        help='isolate launches from previously measured Helios graph durations')
+    parser.add_argument('--runtime', choices=(bootstrap.VERSION, '0.7.8'), default=bootstrap.VERSION,
+                        help='runtime only; 0.7.8 requires FLARE_BIN and PREPARE=0')
     parser.add_argument('--output', type=Path, help='new private directory (default work/matrix-*)')
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args()
+    if args.runtime != bootstrap.VERSION and (not os.getenv('FLARE_BIN') or os.getenv('PREPARE') != '0'):
+        parser.error('runtime comparison requires an explicit FLARE_BIN and PREPARE=0')
     args.profiles = args.profiles.split(',')
+    args.sampling = sampling_policy.parameters(parser, args)
+    if (args.sampling.get('top_k', 64) != 64 or args.sampling.get('top_p', .95) != .95) and set(args.profiles) != {'sampling'}:
+        parser.error('non-default --top-k or --top-p requires --profiles sampling')
     args.modes = args.modes.split(',')
     args.clients = args.clients.split(',')
+    if args.scheduler_detail and 'decode' not in args.modes:
+        parser.error('--scheduler-detail requires decode')
     if not all(name in PROFILES for name in args.profiles):
         parser.error('profiles: ' + ', '.join(PROFILES))
     if len(set(args.modes)) != len(args.modes) or not set(args.modes) <= set(MODES):
@@ -93,7 +107,8 @@ def workloads(args, disk):
         common = ['--reps', str(args.reps), '--seed', str(args.seed)]
         if mode == 'decode':
             for clients in args.clients:
-                yield f'decode-c{clients}', ['--mode', mode, '--clients', clients, '--tokens', str(args.tokens), *common]
+                yield f'decode-c{clients}', ['--mode', mode, '--clients', clients, '--tokens', str(args.tokens),
+                                             *(['--scheduler-detail'] if args.scheduler_detail else []), *common]
             continue
         if args.answer_tokens:
             common.extend(['--tokens', str(args.answer_tokens)])
@@ -117,9 +132,16 @@ def workloads(args, disk):
 def measure(args, output, state, lock, results):
     for index, name in enumerate(args.profiles, 1):
         plan = service.options('start', ['--profile', name, '--parallel', str(args.parallel)])
+        plan.runtime_version = args.runtime
+        plan.no_scheduler_cost_cache = args.no_scheduler_cost_cache
         jobs = list(workloads(args, plan.disk != '0'))
+        for _, flags in jobs:
+            for parameter, value in args.sampling.items():
+                flags.extend(['--' + parameter.replace('_', '-'), str(value)])
         if args.dry_run:
             print(f'{index}: {name} ({plan.profile.fingerprint()[:12]}) parallel={plan.parallel} '
+                  f'runtime={args.runtime} cost_cache={not args.no_scheduler_cost_cache} '
+                  f'sampling={args.sampling or "default"} '
                   + ', '.join(label for label, _ in jobs))
             continue
         # Only the prime/restore pair should ever share disk state across launches.
@@ -148,6 +170,7 @@ def measure(args, output, state, lock, results):
                                    manifest_sha256=digest, flags=plan.profile.flags(), adaptive=plan.profile.adaptive,
                                    memory=plan.memory, disk=plan.disk, slots=plan.parallel, kv_tokens=plan.context,
                                    checkpoint_work_percent=plan.checkpoint_work,
+                                   runtime_version=plan.runtime_version, scheduler_cost_cache=not plan.no_scheduler_cost_cache,
                                    receipt=None, status=None)
                         results.append(row)
                         try:
