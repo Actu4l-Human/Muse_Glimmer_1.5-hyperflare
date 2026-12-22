@@ -2,7 +2,7 @@
 """Offline first-position Glimmer NVFP4 packing and accumulation diagnostic."""
 import argparse
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 import os
 from pathlib import Path
 from statistics import median
@@ -35,6 +35,7 @@ class NativeRow:
     activation: Activation | None
     alpha: object
     input_reciprocal: object
+    geometry: object | None
 
 
 @contextmanager
@@ -42,6 +43,7 @@ def _capture_projections(decoder, records):
     """Copy invocation-local scratch before it is reused, without altering the launch."""
     import torch
     from hardware_reference import _LAYER_GROUPS
+    from w4a16_reference import Geometry
 
     def hook(projection, layer, group, names, scaled):
         state = projection.plan.prepared.state
@@ -51,12 +53,15 @@ def _capture_projections(decoder, records):
             raise RuntimeError(f'unexpected native projection lowering: {group}')
         original = projection.run_into
         reciprocal = projection.activation_scale.cpu() if scaled else None
+        geometry = None if scaled else Geometry.from_prepared(state)
 
         def capture(source, output, workspace, **kwargs):
             result = original(source, output, workspace, **kwargs)
             expected_rows = 1 if layer is None else _NATIVE_ROWS
-            if source.shape != (expected_rows, query.in_features) or result.shape[0] != expected_rows:
-                raise RuntimeError(f'unexpected native projection rows: {group}')
+            if (source.shape != (expected_rows, query.in_features) or source.dtype != torch.bfloat16
+                    or result.shape != (expected_rows, query.out_features) or result.dtype != torch.bfloat16
+                    or (geometry is not None and (geometry.rows != expected_rows or projection.bias is not None))):
+                raise RuntimeError(f'unexpected native projection shape or dtype: {group}')
             activation = None
             alpha = None
             if scaled:
@@ -65,7 +70,7 @@ def _capture_projections(decoder, records):
                 activation = Activation(row.packed.cpu(), row.scales.cpu())
                 alpha = workspace[alpha_start:alpha_start + 4].view(torch.float32).cpu()
             records.append(NativeRow(layer, group, names, source[0].cpu(), result[0].cpu(),
-                                     activation, alpha, reciprocal))
+                                     activation, alpha, reciprocal, geometry))
             return result
 
         return patch.object(projection, 'run_into', capture)
@@ -173,6 +178,7 @@ def _same_input(snapshot, records, device):
     from hyperflare_recipes.reference.muse_spark import CheckpointReader
     from hyperflare_recipes.reference.qwen38_quant import Nvfp4Projection, nvfp4_linear_reference, read_nvfp4_projection
     from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+    from w4a16_reference import projection
 
     reader = CheckpointReader(inspect_indexed_checkpoint(snapshot), device)
     packing, projections = [], []
@@ -196,6 +202,7 @@ def _same_input(snapshot, records, device):
         offset = 0
         rows = None
         for name, blocks in parts:
+            component_start = offset
             chunks = {}
             for part in blocks:
                 if rows is None:
@@ -215,6 +222,9 @@ def _same_input(snapshot, records, device):
                 if input_scale is None:
                     native_dot = pinned_dot = ideal_dot = dots[0]
                     native_alpha = pinned_alpha = ideal_alpha = weight_gain.double()
+                    for key, row in projection(values, part.packed, part.scales, weight_gain,
+                                               record.geometry, compare=True).items():
+                        chunks.setdefault(key, []).append(row)
                 else:
                     native_dot, ideal_dot, staged_dot, pinned_dot = dots.unbind(0)
                     native_alpha = record.alpha.reshape(()).to(device).double()
@@ -238,10 +248,64 @@ def _same_input(snapshot, records, device):
             metrics = _paired_projection_metrics({key: torch.cat(values) if len(values) > 1 else values[0]
                                                   for key, values in chunks.items()})
             projections.append({'layer_index_0_based': record.layer, 'component': name,
-                                'arithmetic': 'w4a16' if input_scale is None else 'w4a4', **metrics})
+                                'arithmetic': 'w4a16' if input_scale is None else 'w4a4',
+                                'output_values': offset - component_start, **metrics})
+            if record.geometry is not None:
+                projections[-1]['w4a16_geometry'] = asdict(record.geometry)
         if offset != record.result.numel() and not (is_head and 0 <= record.result.numel() - offset < 64):
             raise RuntimeError(f'checkpoint rows do not match native projection width: {record.group}')
     return packing, projections
+
+
+@dataclass(frozen=True)
+class _ReplayProjection:
+    name: str
+    checkpoint: object
+    geometry: object
+
+
+class _TacticReplay:
+    """Associate independently read layer weights with the corresponding launch geometry."""
+    def __init__(self, records, read):
+        self.read = read
+        self.layers = {f'model.language_model.layers.{record.layer}.{name}': record.geometry
+                       for record in records if record.layer is not None and record.geometry is not None
+                       for name in record.names}
+        self.head = next(record.geometry for record in records if record.layer is None)
+        self.head_columns = 0
+        self.used = set()
+
+    def read_projection(self, reader, name):
+        checkpoint = self.read(reader, name)
+        if checkpoint.input_scale is not None:
+            return checkpoint
+        if name not in self.layers:
+            raise RuntimeError(f'missing native W4A16 geometry for reference layer: {name}')
+        return _ReplayProjection(name, checkpoint, self.layers[name])
+
+    def linear(self, values, part, *, quant_scale_math='micro'):
+        from w4a16_reference import MODEL, projection
+
+        if isinstance(part, _ReplayProjection):
+            checkpoint, geometry = part.checkpoint, part.geometry
+        elif part.input_scale is not None:
+            return independent_linear(values, part, quant_scale_math=quant_scale_math)
+        else:
+            # numerical.reference constructs the streamed head blocks directly.
+            checkpoint, geometry = part, self.head
+        if quant_scale_math != 'micro' or values.numel() != values.shape[-1]:
+            raise ValueError('tactic replay requires the one-row micro reference plan')
+        output = projection(values, checkpoint.packed, checkpoint.scales, checkpoint.weight_scale_2.reshape(()),
+                            geometry, compare=False)[MODEL].view(*values.shape[:-1], -1)
+        if isinstance(part, _ReplayProjection):
+            self.used.add(part.name)
+        else:
+            self.head_columns += part.packed.shape[0]
+        return output
+
+    def check_coverage(self):
+        if self.used != self.layers.keys() or not 0 <= self.head.n - self.head_columns < 64:
+            raise RuntimeError('incomplete independent W4A16 first-position replay')
 
 
 def _summarize_metrics(rows, names, identity):
@@ -268,12 +332,13 @@ def _paired_projection_metrics(rows):
     native_fixed = rows['fp64_native_pack_native_alpha']
     pinned = rows['pinned']
     pinned_fixed = rows['fp64_pinned_pack_pinned_alpha']
+    epilogue = rows['fp64_native_pack_fp32_epilogue'].bfloat16()
+    old_pair = _score(native, epilogue)
     metrics = {
         'native_bf16_vs_pinned_bf16': _score(native, pinned.bfloat16()),
         'native_bf16_vs_ideal_bf16': _score(native, bf16_rne(ideal)),
         'native_bf16_vs_rounded_fp64_same_pack_and_alpha': _score(native, bf16_rne(native_fixed)),
-        'native_bf16_vs_fp64_dot_fp32_epilogue_same_pack_and_alpha': _score(
-            native, rows['fp64_native_pack_fp32_epilogue'].bfloat16()),
+        'native_bf16_vs_fp64_dot_fp32_epilogue_same_pack_and_alpha': old_pair,
         'pinned_fp32_vs_fp64_same_pack_and_alpha': _score(pinned, pinned_fixed),
         'pinned_bf16_vs_rounded_fp64_same_pack_and_alpha': _score(pinned.bfloat16(), bf16_rne(pinned_fixed)),
     }
@@ -283,10 +348,37 @@ def _paired_projection_metrics(rows):
             kind: _score(rows[f'fp64_{kind}_pack_native_alpha'], native_fixed)
             for kind in ('ideal', 'staged', 'pinned')}
         metrics['fp64_same_ideal_pack_alpha_error'] = _score(ideal_fixed, ideal)
+    else:
+        from w4a16_reference import HYPOTHESES
+
+        before = native != epilogue
+        changes = {}
+        for name in HYPOTHESES:
+            candidate = rows[name]
+            pair = _score(native, candidate)
+            metrics[f'native_bf16_vs_{name}'] = pair
+            metrics[f'fp64_dot_fp32_epilogue_vs_{name}'] = _score(epilogue, candidate)
+            if pair.get('finite') and old_pair.get('finite'):
+                after = native != candidate
+                fixed = int((before & ~after).count_nonzero())
+                changes[name] = {'fixed': fixed, 'introduced': pair['different_values'] - old_pair['different_values'] + fixed}
+        metrics['changes_vs_old_fp64_dot_fp32_epilogue'] = changes
     return metrics
 
 
-def _compare_logits(native, pinned, pinned_one, improved):
+def _w4a16_summary(rows, paths, hypotheses):
+    changes = {name: {'comparable_sites': 0, 'fixed': 0, 'introduced': 0} for name in hypotheses}
+    for row in rows:
+        for name, result in row['changes_vs_old_fp64_dot_fp32_epilogue'].items():
+            changes[name]['comparable_sites'] += 1
+            changes[name]['fixed'] += result['fixed']
+            changes[name]['introduced'] += result['introduced']
+    return dict(output_values=sum(row['output_values'] for row in rows),
+                metrics=_summarize_metrics(rows, paths, ('layer_index_0_based', 'component')),
+                changes_vs_old_fp64_dot_fp32_epilogue=changes)
+
+
+def _compare_logits(native, pinned, pinned_one, improved, tactic):
     from numerical import compare_logits, MIN_COSINE
 
     return {'input_position_1_based': 1, 'strict_cosine_threshold': MIN_COSINE,
@@ -296,6 +388,10 @@ def _compare_logits(native, pinned, pinned_one, improved):
                 compare_logits('independent_one_row/pinned_five_row_micro', 1, improved, pinned),
                 compare_logits('independent_one_row/pinned_one_row_micro', 1, improved, pinned_one),
                 compare_logits('pinned_one_row_micro/pinned_five_row_micro', 1, pinned_one, pinned),
+                compare_logits('tactic_one_row/native_prefill', 1, tactic, native),
+                compare_logits('tactic_one_row/independent_one_row', 1, tactic, improved),
+                compare_logits('tactic_one_row/pinned_one_row_micro', 1, tactic, pinned_one),
+                compare_logits('tactic_one_row/pinned_five_row_micro', 1, tactic, pinned),
             ]}
 
 
@@ -304,6 +400,7 @@ def collect(snapshot, config):
     from hyperflare_recipes.reference import qwen38_quant
     from numerical import EXECUTION_MODE, reference
     from tokenizers import Tokenizer
+    from w4a16_reference import HYPOTHESES, MODEL
 
     device = torch.device('cuda:0')
     tokenizer = Tokenizer.from_file(str(snapshot / 'tokenizer.json'))
@@ -317,6 +414,7 @@ def collect(snapshot, config):
         start = perf_counter()
         packing, projections = _same_input(snapshot, records, device)
         timing['same_input_checkpoint_reads_and_comparison_wall_seconds'] = perf_counter() - start
+        replay = _TacticReplay(records, qwen38_quant.read_nvfp4_projection)
         del records
         print('Running unchanged five-row Transformers reference', flush=True)
         start = perf_counter()
@@ -335,6 +433,13 @@ def collect(snapshot, config):
         with patch.object(qwen38_quant, 'nvfp4_linear_reference', independent_linear):
             improved = reference(snapshot, tokens[:1], (1,), device)[1]
         timing['independent_reference_wall_seconds'] = perf_counter() - start
+        print('Running independent one-row tactic W4A16 projection reference', flush=True)
+        start = perf_counter()
+        with (patch.object(qwen38_quant, 'read_nvfp4_projection', replay.read_projection),
+              patch.object(qwen38_quant, 'nvfp4_linear_reference', replay.linear)):
+            tactic = reference(snapshot, tokens[:1], (1,), device)[1]
+        replay.check_coverage()
+        timing['tactic_reference_wall_seconds'] = perf_counter() - start
     packing_summary = _summarize_metrics(packing, {kind: (kind, 'native_vs_reference_qdq')
                                                   for kind in ('pinned_micro', 'ideal', 'staged_fp32')},
                                          ('layer_index_0_based', 'group'))
@@ -351,19 +456,35 @@ def collect(snapshot, config):
     scaled_paths = {f'fp64_same_native_alpha_pack_error_{kind}': ('fp64_same_native_alpha_pack_error', kind)
                     for kind in ('ideal', 'staged', 'pinned')}
     scaled_paths['fp64_same_ideal_pack_alpha_error'] = ('fp64_same_ideal_pack_alpha_error',)
+    tactic_paths = {key: (key,) for name in HYPOTHESES
+                    for key in (f'native_bf16_vs_{name}', f'fp64_dot_fp32_epilogue_vs_{name}')}
+    w4a16_rows = [row for row in projections if row['arithmetic'] == 'w4a16']
+    w4a16_paths = paired_paths | tactic_paths
+    w4a16_summary = _w4a16_summary(w4a16_rows, w4a16_paths, HYPOTHESES)
     projection_summary = {
-        kind: _summarize_metrics([row for row in projections if row['arithmetic'] == kind],
-                                 paths, ('layer_index_0_based', 'component'))
-        for kind, paths in (('w4a4', paired_paths | scaled_paths), ('w4a16', paired_paths))}
+        'w4a4': _summarize_metrics([row for row in projections if row['arithmetic'] == 'w4a4'],
+                                   paired_paths | scaled_paths, ('layer_index_0_based', 'component')),
+        'w4a16': w4a16_summary['metrics'],
+    }
+    by_geometry = {}
+    for row in w4a16_rows:
+        key = tuple(row['w4a16_geometry'].items())
+        by_geometry.setdefault(key, []).append(row)
+    geometry_summary = [dict(geometry=dict(key), **_w4a16_summary(rows, w4a16_paths, HYPOTHESES))
+                        for key, rows in by_geometry.items()]
     return {'execution_mode': EXECUTION_MODE, 'torch': torch.__version__,
             'cuda_compute_capability': list(torch.cuda.get_device_capability(0)),
             'native_prefill_rows': _NATIVE_ROWS, 'native_warmups': 1,
             'timing_scope': 'Host wall time, including synchronization; observer includes request reset and logits transfer; '
                             'reference timings include weight IO. These are not throughput or token latency comparisons.',
-            'timing': timing, 'logits': _compare_logits(native, pinned, pinned_one, improved),
+            'timing': timing, 'logits': _compare_logits(native, pinned, pinned_one, improved, tactic),
             'warmed_native_logits_vs_instrumented': repeatability,
             'same_input': {'packing': packing, 'projections': projections,
-                           'packing_summary': packing_summary, 'projection_summary': projection_summary},
+                           'packing_summary': packing_summary, 'projection_summary': projection_summary,
+                           'w4a16_output_values': w4a16_summary['output_values'],
+                           'w4a16_changes_vs_old_fp64_dot_fp32_epilogue':
+                               w4a16_summary['changes_vs_old_fp64_dot_fp32_epilogue'],
+                           'w4a16_geometry_summary': geometry_summary},
             'attribution_scope': {
                 'ideal': 'Checkpoint calibration, exact-boundary FP64 scaling and nearest-even E4M3FN and E2M1; '
                          'FP64 sum of scaled products and single BF16 rounding.',
@@ -373,10 +494,34 @@ def collect(snapshot, config):
                 'sum_and_epilogue': 'Native BF16 vs rounded FP64 holds actual activation bytes and captured alpha fixed. '
                                     'A second control rounds the FP64 dot to FP32, multiplies alpha in FP32, and casts '
                                     'to BF16. Residual error against this control is not explained by that epilogue model; '
-                                    'native intermediate accumulators and reduction order are not exposed.',
-                'logits': 'The independent replay shares Transformers non-projection operations and uses one causal row. '
-                          'The strict observation uses the unchanged five-row decoder and head reference; '
-                          'a pinned one-row control separates the effect of reference row geometry.',
+                                    'native intermediate accumulators are not observed.',
+                'w4a16': {
+                    'operands': 'Both stock paths multiply BF16 E2M1 by BF16 E4M3; every finite product is '
+                                'exactly representable in BF16. The old W4A16 FP64 baseline already has the same '
+                                'BF16 source and decoded weight values. Weight gain is never folded into BF16 weights.',
+                    'schedule': 'Actual stock prepared projection metadata, using independently decoded checkpoint '
+                                'rows and only row zero of the operand; dense uses contiguous K16, TC-GEMV uses '
+                                'two K16 instructions per q with four values per lane quad. CTA/warp and split '
+                                'reductions are FP32 in index order. Dense scales each split first; GEMV scales last.',
+                    'fp64_tactic_fp32_partials': 'FP64 sum within each logical warp partition, cast to FP32 at its end.',
+                    'k16_tactic_rne': 'FP64 sum of BF16 products plus prior accumulator, FP32 nearest-even per K16.',
+                    'k16_tactic_rtz': 'The same K16 recurrence with FP32 truncation toward zero.',
+                    MODEL: 'Denormalized exact products and prior FP32 accumulator aligned to the largest exponent '
+                           'with 25 fractional bits; signed truncation on alignment and FP32 truncation after '
+                           'each K16. This published H100/B200-style hypothesis is not a GB10 hardware contract.',
+                    'source_for_25bit_hypothesis': 'https://arxiv.org/abs/2512.07004v2',
+                    'limits': 'Independent SIMT implementation (no b12x projection or tensor-core MMA). Only the first '
+                              'query row is computed, even at M128. No claim for nonfinite/subnormal silicon corner '
+                              'semantics, sign-of-zero parity, alternate tactics, or overall serving performance.',
+                    'prior_documented_fp64_dot_fp32_epilogue': {
+                        'different_values': 951, 'different_sites': 201, 'sites': 261,
+                    },
+                },
+                'logits': 'Both independent replays share Transformers non-projection operations and one causal row. '
+                          'They differ only in W4A16 arithmetic; W4A4 retains the ideal independent reference. '
+                          'No captured activation or projection result enters either replay. The strict observation '
+                          'uses the unchanged five-row decoder and head reference; a pinned one-row control '
+                          'separates the effect of reference row geometry.',
             }}
 
 
@@ -405,7 +550,7 @@ def main(argv=None):
             with gpu_config(state, 'control') as config:
                 report = collect(snapshot, config)
             write_receipt(args.receipt, {
-                'suite': 'glimmer-nvfp4-precision-v1', 'checkpoint': TARGET.repo, 'checkpoint_revision': TARGET.revision,
+                'suite': 'glimmer-nvfp4-precision-v2', 'checkpoint': TARGET.repo, 'checkpoint_revision': TARGET.revision,
                 'checkpoint_verified': True, 'checkpoint_verification_wall_seconds': verification_seconds,
                 'hyperflare_version': bootstrap.VERSION, 'recipes_revision': bootstrap.RECIPES,
                 'qualification': 'diagnostic_only_does_not_modify_or_replace_the_strict_gate', **report,
