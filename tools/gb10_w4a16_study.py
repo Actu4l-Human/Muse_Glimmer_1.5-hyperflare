@@ -27,11 +27,11 @@ def _prepare(weight, source, *, exact, program, compile_graph):
     plan = blockscaled.plan(query, override=config)
     values, scales, gain, _ = blockscaled.weight_parts(weight)
     activation_scale = weight.activation_global_scale
-    workspace = None
+    # A repeated plan (aligned view or another layer) can skip priming. Each
+    # graph still needs its own live caller-owned split-K workspace.
+    workspace = torch.empty(plan.memory_requirements().scratch_nbytes, dtype=torch.uint8, device=source.device)
 
     def prepare(state):
-        nonlocal workspace
-        workspace = torch.empty(state.required_workspace, dtype=torch.uint8, device=source.device)
         return PreparedCall(run=lambda: state.run(source, values, scales, gain, out=out,
                                                   workspace=workspace, activation_scale=activation_scale))
 
@@ -119,7 +119,7 @@ def _latency(executions, seed, trials, *, flush, projections=1):
         for key in order:
             start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
             if flush is not None:
-                flush.zero_()
+                flush()
             else:
                 # Match each sample's immediate predecessor. For rotation,
                 # the tail and head are consecutive with no synthetic flush.
@@ -170,8 +170,15 @@ def _race(weight, seed, trials, flush, *, compile_graph, program, edge='exact16'
     if edge == 'exact16':
         report['latency'] = {
             'warm': _latency(executions, seed, trials, flush=None),
-            'cold': _latency(executions, seed, trials, flush=flush),
+            'cold': _latency(executions, seed, trials, flush=flush.zero_),
         }
+        if program != gb10.PROGRAM:
+            # Writing the eviction buffer can leave dirty lines whose writeback
+            # cost depends on the candidate's L2 eviction hints. Read the same
+            # initialized buffer instead; the read is outside the timed events.
+            sink = torch.empty((), dtype=torch.float32, device=flush.device)
+            report['latency']['after_read'] = _latency(
+                executions, seed, trials, flush=lambda: torch.sum(flush, dim=0, dtype=sink.dtype, out=sink))
         for cache, timing in report['latency'].items():
             old, new = (timing[name]['median_us'] for name in ('control', 'candidate'))
             print(f'K={k} N={weight.out_features} {cache}: {old:.2f} -> {new:.2f} us; '

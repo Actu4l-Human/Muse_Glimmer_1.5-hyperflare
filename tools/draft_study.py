@@ -9,6 +9,8 @@ from unittest.mock import patch
 
 import benchmark
 import bootstrap
+import branches
+import context_tree
 from checkpoint import ASSISTANT, MODEL_ID, TARGET, verified_view
 import distillation
 import draft_adapter
@@ -16,6 +18,7 @@ from gpu_diagnostic import gpu_config
 from profiles import PROFILES
 from receipts import write_receipt
 import service
+import trajectory
 
 
 # Separate synthetic training prompts. Never train on benchmark or quality examples.
@@ -269,8 +272,8 @@ def observe(model, tokens, seed, generation, budget, samples, domain, tokenizer)
     return rows
 
 
-def observe_tree(model, tokens, seed, generation, budget):
-    """Count real hedges and replay the first rerouted path of each prompt as a linear chain."""
+def observe_tree(model, tokens, seed, generation, budget, *, contextual):
+    """Replay the first reroute, plus a chain for contextual prompts that may never branch."""
     import torch
     from hyperflare_recipes.components import parallel_draft
     from hyperflare_recipes.recipes.muse_glimmer.config import PAGE_TOKENS
@@ -283,14 +286,14 @@ def observe_tree(model, tokens, seed, generation, budget):
     model.buffers['query_lengths'][0] = WIDTH
     if int(requests.generated_tokens[0]) != 1 or int(requests.consumed_tokens[0]) != len(tokens):
         raise RuntimeError('unexpected tree prefill')
-    rows, replay = [], {}
+    rows, checks = [], []
     route, compact = parallel_draft.finish_tree, parallel_draft.compact_path
     current = {}
 
     def trace(m, proposal, primary, limit, *args):
         acceptance, path = route(m, proposal, primary, limit, *args)
         current.update(metadata=m, hit=int(acceptance.accepted_drafts[0]) > int(primary.accepted_drafts[0]),
-                       leaves=WIDTH - int(limit[0]))
+                       leaves=WIDTH - int(limit[0]), offset=int(proposal.base_offset[0]))
         return acceptance, path
 
     def cache_rows():
@@ -308,7 +311,7 @@ def observe_tree(model, tokens, seed, generation, budget):
 
     def check_path(path, *args):
         result = compact(path, *args)
-        if current['hit'] and not replay:
+        if (contextual and not rows) or (current['hit'] and not any(check['rerouted'] for check in checks)):
             # The tree decoder is read-only until commit. Replay the exact same
             # prefix from the same physical cache, moving the leaf next to its parent.
             inputs, hidden, logits, auxiliary, records = result
@@ -321,53 +324,73 @@ def observe_tree(model, tokens, seed, generation, budget):
         return result
 
     generated = 1
+    limit = int(requests.max_new_tokens[0])
     with patch.object(parallel_draft, 'finish_tree', trace), patch.object(parallel_draft, 'compact_path', check_path):
         while generated < budget:
             current.clear()
             model.buffers['submission_sequence'].add_(1)
             result = spec.observe()
             emitted = int(result['commit.emitted_count'][0])
+            eligible = not contextual or context_tree.use_tree(limit, generated, current['offset'])
+            if not eligible and current['leaves']:
+                raise RuntimeError('ineligible contextual round used a tree leaf')
             generated += emitted
             if (not result['acceptance.valid'][0] or emitted != int(result['commit.accepted_drafts'][0]) + 1
                     or int(requests.status[0]) != RUNNING or int(requests.consumed_tokens[0]) != len(tokens) + generated - 1):
                 raise RuntimeError('invalid or truncated tree commit')
-            rows.append(dict(emitted=emitted, leaves=current['leaves'], hit=current['hit']))
+            rows.append(dict(emitted=emitted, leaves=current['leaves'], hit=current['hit'], eligible=eligible))
             if 'before' not in current:
                 continue
             after = cache_rows().view(torch.int16)
             expected = current['expected'].view(torch.int16)
             before = current['before'].view(torch.int16)
-            replay.update(accepted_inputs=emitted, layers=after.shape[0] // 2,
+            replay = dict(round=len(rows), rerouted=current['hit'], accepted_inputs=emitted, layers=after.shape[0] // 2,
                           committed_kv_mismatches=int((after[:, :emitted] != expected[:, :emitted]).sum()),
                           uncommitted_kv_changes=int((after[:, emitted:] != before[:, emitted:]).sum()))
+            checks.append(replay)
             for name, actual, linear in zip(('hidden', 'logits', 'auxiliary'), current['actual'], current['linear'], strict=True):
                 a, b = actual[:emitted].float(), linear[:emitted].float()
                 replay[name] = dict(min_cosine=float(torch.nn.functional.cosine_similarity(a, b).min()),
                                     unequal_values=int((a != b).sum()))
                 if name == 'logits':
                     replay[name]['top1_disagreements'] = int((a.argmax(-1) != b.argmax(-1)).sum())
-    return rows, replay
+    return rows, checks
 
 
 def tree_report(model, snapshot, tokenizer, workload, args):
-    rounds, replays = [], []
+    rounds, replays, prompts = [], [], []
     for rep in range(args.reps):
         for i, (domain, messages, settings) in enumerate(benchmark.decode_jobs(workload, rep, 4)):
             tokens = encode(snapshot, tokenizer, messages)
-            rows, replay = observe_tree(model, tokens, settings['seed'], 100 + rep * 4 + i, args.tokens)
+            rows, checks = observe_tree(model, tokens, settings['seed'], 100 + rep * 4 + i, args.tokens,
+                                        contextual=args.profile == 'tree-context')
             rounds.extend(rows)
-            if replay:
-                replays.append(dict(domain=domain, seed=settings['seed'], **replay))
+            prompts.append(dict(domain=domain, seed=settings['seed'], rounds=len(rows),
+                                eligible=sum(r['eligible'] for r in rows), branched=sum(r['leaves'] > 0 for r in rows),
+                                reroutes=sum(r['hit'] for r in rows), emitted=sum(r['emitted'] for r in rows)))
+            replays.extend(dict(domain=domain, seed=settings['seed'], **check) for check in checks)
             print(f"Tree {rep + 1}.{i + 1}: {sum(r['hit'] for r in rows)} reroutes in {len(rows)} rounds", flush=True)
     evaluation = dict(rounds=len(rounds), mean_emitted=sum(r['emitted'] for r in rounds) / len(rounds),
-                      leaves=sum(r['leaves'] for r in rounds), reroutes=sum(r['hit'] for r in rounds))
-    passed = bool(replays) and all(not r['committed_kv_mismatches'] and not r['uncommitted_kv_changes']
-                                  and not r['logits']['top1_disagreements'] and r['logits']['min_cosine'] >= .99
-                                  for r in replays)
+                      leaves=sum(r['leaves'] for r in rounds), reroutes=sum(r['hit'] for r in rounds),
+                      leaf_histogram=dict(Counter(r['leaves'] for r in rounds)))
+    contextual = args.profile == 'tree-context'
+    chain_only = contextual and args.tokens + WIDTH < context_tree.MIN_BUDGET
+    rerouted = sum(r['rerouted'] for r in replays)
+    chains = len(replays) - rerouted
+    coverage = dict(chain_only=chain_only, chains=chains, reroutes=rerouted)
+    # A first-round chain must not certify a planner that never uses a leaf.
+    covered = (not contextual or chains == len(prompts)) and (
+        not evaluation['leaves'] if chain_only else rerouted > 0)
+    passed = covered and all(
+        not r['committed_kv_mismatches'] and not r['uncommitted_kv_changes']
+        and not r['logits']['top1_disagreements'] and r['logits']['min_cosine'] >= .99
+        and (not contextual or not any(r[key]['unequal_values'] for key in ('logits', 'hidden', 'auxiliary')))
+        for r in replays)
     return dict(target=TARGET.revision, assistant=ASSISTANT.revision, recipes=bootstrap.RECIPES,
                 profile=args.profile, export_fingerprint=PROFILES[args.profile].fingerprint(),
                 execution='eager_bf16_kv_tp1', minimum_tokens=args.tokens, repetitions=args.reps,
-                evaluation=evaluation, path_replays=replays, passed=passed)
+                evaluation=evaluation, prompts=prompts, admitted_tokens=args.tokens + WIDTH,
+                path_coverage=coverage, path_replays=replays, passed=passed)
 
 
 def collect(snapshot, assistant, config, args):
@@ -375,7 +398,8 @@ def collect(snapshot, assistant, config, args):
     from tokenizers import Tokenizer
     from hyperflare_recipes.recipes.muse_glimmer.bootstrap import prepare, PreparationConfig, RECIPE
     tokenizer = Tokenizer.from_file(str(snapshot / 'tokenizer.json'))
-    spec = replace(RECIPE.parameters.speculation, adaptive=False, graph_budget=2)
+    budget = 4 if PROFILES[args.profile].extra_widths else 2
+    spec = replace(RECIPE.parameters.speculation, adaptive=False, graph_budget=budget)
     params = replace(RECIPE.parameters, speculation=spec, max_concurrency=1, prefill_chunk=PREFILL,
                      autotune_effort='off', compiled_forwards=False, compile_workers=2)
     options = PreparationConfig(parameters=params, context=65536, snapshot_budget_bytes=512 << 20,
@@ -385,13 +409,16 @@ def collect(snapshot, assistant, config, args):
     output = args.distill or args.fit_hidden
     trainer = draft_adapter if args.fit_hidden else distillation
     corpus = (*distillation.TRAIN, *distillation.VALIDATION) if output else ()
+    fixed = args.record_trajectory or args.replay_trajectory
     # A prompt can overshoot the requested budget by at most one full round minus one token.
     examples = trainer.Examples(len(corpus) * (args.tokens + DEPTH)) if corpus else None
     train, validation, evaluation = [], [], []
     workload = benchmark.options(['--clients', '1', '--tokens', str(args.tokens), '--seed', '9187',
                                   '--receipt', str(args.receipt)])
     with torch.no_grad(), prepare(snapshot, options) as model:
-        if args.profile == 'tree':
+        if fixed:
+            return trajectory.study(model, snapshot, tokenizer, workload, args)
+        if args.profile in ('tree', 'tree-context', *branches.TREES):
             return tree_report(model, snapshot, tokenizer, workload, args)
         if samples is not None:
             for i, prompt in enumerate(TRAIN):
@@ -437,15 +464,29 @@ def collect(snapshot, assistant, config, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--receipt', required=True, type=Path)
-    parser.add_argument('--profile', choices=('solo', 'selector', 'calibrated', 'distilled', 'hidden', 'tree'), default='solo',
-                        help='evaluate assistant proposals or replay selected tree paths')
+    parser.add_argument('--profile', choices=('solo', 'selector', 'calibrated', 'distilled', 'hidden', 'tree',
+                                             *branches.TREES, 'tree-context', *trajectory.LINEAR), default='solo',
+                        help='evaluate assistant proposals or replay verification paths')
     training = parser.add_mutually_exclusive_group()
+    training.add_argument('--record-trajectory', type=Path, help='save control candidates and committed counts privately')
+    training.add_argument('--replay-trajectory', type=Path, help='time target verification with fixed control inputs')
     training.add_argument('--fit', type=Path, help='train the legacy diagonal selector JSON file')
     training.add_argument('--distill', type=Path, help='train a low-rank selector with prompt-level validation')
     training.add_argument('--fit-hidden', type=Path, help='fit the hidden-feature projection with prompt-level validation')
     parser.add_argument('--tokens', type=int, default=128, help='stop after reaching this many tokens in full rounds')
     parser.add_argument('--reps', type=int, default=1)
     args = parser.parse_args()
+    if args.record_trajectory:
+        if args.profile != 'control':
+            parser.error('recording a trajectory requires --profile control')
+        if (os.path.lexists(args.record_trajectory) or not args.record_trajectory.parent.is_dir()
+                or args.record_trajectory.resolve() == args.receipt.resolve()):
+            parser.error('--record-trajectory requires a separate new path in an existing directory')
+    elif args.replay_trajectory:
+        if args.profile not in (*trajectory.LINEAR, *trajectory.TREE):
+            parser.error('unsupported replay profile')
+    elif args.profile in trajectory.LINEAR:
+        parser.error('use --record-trajectory or --replay-trajectory for this profile')
     if (args.fit or args.distill or args.fit_hidden) and args.profile != 'solo':
         parser.error('training requires the original solo proposal distribution')
     if not 16 <= args.tokens <= 224 or not 1 <= args.reps <= 10:
@@ -462,7 +503,17 @@ def main():
         with gpu_config(state, args.profile) as config:
             report = collect(snapshot, assistant, config, args)
         write_receipt(args.receipt, report)
+        if args.record_trajectory or args.replay_trajectory:
+            print(f"{report['exact_rounds']}/{report['rounds']} rounds with identical target logits, "
+                  f"{report['top1_misses']} top-1 disagreements")
+            if not report['passed']:
+                raise SystemExit('fixed target logits differ; inspect the receipt')
+            return
         print(f"{report['evaluation']['rounds']} evaluation rounds, {report['evaluation']['mean_emitted']:.3f} tokens/round")
+        if 'path_coverage' in report:
+            coverage = report['path_coverage']
+            scope = 'chain-only budget' if coverage['chain_only'] else 'reroute required'
+            print(f"Path replays ({scope}): {coverage['chains']} chains, {coverage['reroutes']} reroutes")
         if not report.get('passed', True):
             raise SystemExit('tree path replay missing or failed; inspect the receipt')
 

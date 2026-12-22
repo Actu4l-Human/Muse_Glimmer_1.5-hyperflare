@@ -459,7 +459,7 @@ def start(args, state, record, active, lock_fd, *, trace=False):
         spec = report.get('speculation') or {}
         profile = args.profile
         if (model['max_active'] != profile.slots or model.get('prefill_chunk_size') != profile.chunk
-                or (profile.experiment == 'verify' and spec.get('widths') != list(depth.WIDTHS))
+                or (profile.extra_widths and spec.get('widths') != list(depth.WIDTHS))
                 or (profile.drafts and (spec.get('fixed_width') != profile.drafts + 1
                                         or spec.get('token_capacity') != profile.rows))
                 or (not profile.drafts and spec.get('widths'))):

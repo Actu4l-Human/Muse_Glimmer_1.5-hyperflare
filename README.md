@@ -35,6 +35,8 @@ Use `./start.sh --profile NAME` or `FLARE_PROFILE=NAME`. To change exports, stop
 | `tuned-window` / `projection` / `distilled` / `hidden` | 15 | 16 | fixed, control geometry | 2048 |
 | `verify` / `dynamic` | up to 15 | 16 | fixed / adaptive, extra single-request widths | 2048 |
 | `tree` / `w4a16` / `attn-kv` / `sampling` | up to 15 | 16 | separate experiments, control geometry | 2048 |
+| `tree-adaptive` / `tree-async` / `stream` / `matched` / `matched-stream` | 15 | 16 | fixed, control geometry | 2048 |
+| `tree-verify` / `tree-context` / `mlp-pipeline` | up to 15 | 16 | fixed, extra single-request widths | 2048 |
 | `solo` / `swiglu` / `window` / `norm-rope` / `fused` | 15 | 16 | fixed, one slot | 256 |
 | `calibrated` / `selector` | 15 | 16 | fixed, one slot, draft-only changes | 256 |
 
@@ -103,7 +105,7 @@ The matrix alone can try [Flare 0.7.8](https://github.com/NVIDIA/hyperflare-infe
 
 ### GB10 verification and sampling trials
 
-These opt-in profiles keep the pinned runtime, target, assistant, BF16 KV and four-slot geometry. Each requires its **own signed export**. Use one active request to exercise the specialized verification paths. The experiments do not stack: for example, `tree` does not include the `verify` optimizations or adjustable sampling.
+These opt-in profiles keep the pinned runtime, target, assistant, BF16 KV and four-slot geometry. Each requires its **own signed export**. Use one active request to exercise the specialized verification paths. Profiles combine only the changes explicitly listed below.
 
 **Keep `control` for general use.** In the [crossed GB10 trials](BENCHMARKS.md#signed-single-user-results), `tree` averaged 5.69% more throughput at 320 tokens, but the gain reversed in one seed group. Avoid `tree` for constrained JSON: median latency rose from 1.63 to 9.91 seconds and two of five exact-value checks failed. Neither `w4a16` nor `attn-kv` improved overall throughput. Use `sampling` only if you need a different sampling policy.
 
@@ -119,6 +121,48 @@ PARALLEL=1 PREPARE=0 scripts/benchmark-matrix.sh --profiles sampling --clients 1
   --modes decode,quality --tokens 128 --sizes 1024,8192 --answer-tokens 1024 \
   --top-k 20 --top-p 1 --scheduler-detail --no-scheduler-cost-cache
 ```
+
+### Adaptive trees and streaming projections
+
+These four additional exports reuse the tuned control's decisions where applicable, not its compiled code. Prepare `control` first. In [crossed single-user trials](BENCHMARKS.md#adaptive-tree-and-streaming-results), **`tree-verify` was fastest on the longer mixed workload** (36.53 vs 32.96 tok/s). Most of the gain was in prose. It also restored speculative decoding for constrained JSON, but one of ten exact values was wrong. `verify` was more consistent on short requests and faster for code. Keep `control` as the default: the [independent numerical gate](BENCHMARKS.md#software-replay-of-the-first-position) still fails.
+
+```sh
+# With the signed export already prepared and serving stopped:
+HF_HUB_OFFLINE=1 PREPARE=0 PARALLEL=1 ./start.sh --profile tree-verify --no-scheduler-cost-cache
+```
+
+- `tree-adaptive` changes the original `tree` planner, not the verification width. It ranks the first eight possible branches by estimated probability of reaching the parent times the strongest alternative's probability. It spends zero to four tail rows only when that value beats the estimated value of keeping each tail token and a 2% floor. This is a heuristic, not a learned acceptance predictor. Like `tree`, it uses synchronous grammar handling.
+- `tree-async` adds asynchronous grammar delivery. The worker evaluates the primary drafts while the GPU verifies them. If **any** row has a parser mask, the masked primary result stands: a sibling cannot reuse that mask for its residual or bonus. One extra unused mask word distinguishes a parser allowing every vocabulary ID from no parser. This depends on the pinned Flare 0.7.7 worker; the matrix rejects a runtime comparison for these async exports.
+- `tree-verify` adds the compact 16-row MLP kernels, SwiGLU packing and extra short graphs from `verify` to `tree-async`. The full tree uses its own attention; live-window staging is for eligible linear graphs only. This is not `dynamic`.
+- `stream` changes the 16-row W4A16 attention weight loads and prefetch schedule, not the sampler or stored weights. Its offline study compares back-to-back launches, launches after writing or reading a 128 MiB buffer and rotation through more than three L2 capacities of distinct packed weights. Back-to-back does not guarantee cache residency. The rotation test reuses activations; it is not a full decoder.
+
+```sh
+# With serving stopped, choose only the profiles you need.
+HF_HUB_OFFLINE=1 scripts/prepare.sh --profile tree-async
+scripts/study.sh --profile tree-async --tokens 128 --receipt work/async-paths.json
+scripts/projections.sh --profile stream --receipt work/stream-kernels.json
+PREPARE=0 PARALLEL=1 scripts/benchmark-matrix.sh --profiles control,tree-async \
+  --modes schema --seed 9187 --reps 5 --answer-tokens 1024 --no-scheduler-cost-cache
+```
+
+### Fixed-trajectory and context experiments
+
+Use the [matched GB10 comparisons](BENCHMARKS.md#fixed-trajectory-and-context-results) to distinguish time per verification round from extra tokens accepted in a different generation. These are independent, opt-in exports. They do not change `control`, either checkpoint or the runtime pins.
+
+- `matched` and `matched-stream` pin the same assistant projection tactics. The second changes the **target** attention weight loads. Use the projection grids in each `scripts/profile.sh` report to check the dispatch before interpreting timings.
+- `mlp-pipeline` tests the M16 gate/up and down projections against `verify`, including fused BF16 SwiGLU packing. Run `scripts/projections.sh --profile mlp-pipeline --receipt work/mlp.json` for a separate kernel comparison.
+- `tree-context` uses the asynchronous grammar handling of `tree-verify`, but places each alternate leaf in its logical attention column to match the compacted path. A request with `max_tokens` below 192 keeps a single chain. Larger budgets start on a chain too. After eight full-width rounds' worth of proposals the planner may spend rows on alternatives if the request is averaging **under four committed tokens per round**, excluding prefill. This is an online heuristic, not a prompt classifier. A chain still runs through the tree attention kernel. Use `scripts/study.sh --profile tree-context --tokens 208 --receipt work/paths.json` to inspect per-prompt eligibility and branching. It checks each prompt's first chain and first reroute, if any. The eager study admits 16 extra tokens so the last round need not be truncated.
+
+The eager `tree-context` study labels `--tokens` below 176 as **chain-only** coverage. At 176 or above it requires at least one rerouted path. A contextual replay fails on any difference in selected logits, hidden or assistant output values, or a KV write mismatch. Check `path_coverage` in the receipt; neither mode tests every round.
+
+With the server stopped, record one synthetic control run, then replay it under the other profiles. **Keep the trajectory private:** unlike aggregate receipts, it contains candidate token IDs, including rejected drafts. Use new output paths. This diagnostic does not need the signed exports.
+
+```sh
+scripts/study.sh --profile control --tokens 32 --reps 3 --record-trajectory work/inputs.json --receipt work/baseline.json
+scripts/study.sh --profile verify --tokens 32 --reps 3 --replay-trajectory work/inputs.json --receipt work/fixed-verify.json
+```
+
+Replay also supports `control`, `mlp-pipeline`, `matched`, `matched-stream`, `tree-verify` and `tree-context`. Use the same token budget and compare only the same `trajectory_sha256`. The CUDA events include metadata packing, the target forward and KV commit, **not** prefill, the assistant, sampling, branching, server scheduling or the client. Trees use a linear mask here. A separate untimed pass checks every row's logits against the natural control round. Any difference returns nonzero and leaves a diagnostic receipt. This tests an uncompiled single-lane CUDA graph with heuristic tuning, not the compiled service.
 
 ### Single-user experiments
 
@@ -175,6 +219,8 @@ Each matrix profile gets its own temporary disk cache when enabled; only that pr
 - **Decode** uses the same four lanes at one and four clients, distinct cache salts, a warmup burst, and fixed generation lengths including reasoning. Aggregate throughput divides tokens by total active burst time including prefill and the slowest lane. It does not add per-stream rates. This workload measures speed, not completed answers.
 - **Prefill** sizes prompts with the server tokenizer and checks actual prompt and cache counts. **Cache** measures repeated system prompts, changed questions, growing turns and isolated namespaces. Add `--cache-clients 4` for competing archives. A restored disk hit requires a positive NVMe restore counter after restart.
 - **Reasoning** scores four short problems at the four allowance presets. First streamed output and first non-whitespace visible content are separate. Visible tokens are retokenized from the final text; they need not add up with reasoning tokens to total generation.
+- **Schema** runs the same strict JSON case twice per seed on one Hyperflare client. One request has a fresh salt; the other reuses a single namespace primed outside the timed counters. Order alternates by seed. The receipt checks actual cache counts (zero vs positive), expected field types and exact answers separately. A valid object with the wrong station name still fails. The excluded prime has its own grade.
+- **Schema suite** (`--modes schema-suite` in the matrix) compares the original station question against an explicit extraction instruction, plus four cases with decoys, nested fields, ordered arrays or arithmetic. Each has a separate primed namespace. Inspect `grading.by_case` for exact-value errors versus invalid structure, and `performance.pair_deltas` for reused minus fresh timings on confirmed pairs. Invalid structure, wrong values or missing cache evidence fail the run.
 - **Behavioral qualification** grades exact answers, arithmetic, restricted integer formulas (never executing model code), schema-constrained JSON and a named tool call with exact local argument validation. Flare 0.7.7 rejects server-enforced `strict: true` for Glimmer's ATEM tool syntax. The long tasks test literal and paraphrased clues near the start, middle and end of a ledger, plus a two-lot lookup and sum. These are synthetic probes, not public benchmark scores. `--quick` skips the calendar and multi-hop tasks. `--compare` checks paired outcomes, not token identity or server attestation. SGLang uses plain JSON and skips the named tool and schema cases.
 - **Numerical qualification** requires the local verified snapshot, idle GPU and managed exporter. It compares target-only, uncompiled BF16-KV forwards against a layer-streamed Transformers NVFP4 reference at every short position and at 2,048/4,096 tokens. It fails on nonfinite logits, any top-1 mismatch or cosine below 0.99. Use `--numerical-mode short` or `long` to isolate a failure. This does not validate compiled graph replay, the draft model or FP8 KV.
 
@@ -184,8 +230,9 @@ In Hyperflare prefill, cache and reasoning runs, `token_first_s` times the first
 
 Run one GPU job at a time, with serving stopped. Use new output paths. `study.sh` and numerical checks require the pinned local exporter and verified snapshots; they do not time a signed server. `profile.sh` requires Nsight Systems, a prebuilt, already trusted managed core, and anonymous loopback access. Keep traces private: they contain system paths and process metadata. Never benchmark throughput under the profiler.
 
-- `scripts/study.sh --profile tree --tokens 128 --receipt work/tree-paths.json` counts reroutes and replays the first selected leaf of each prompt as a linear path through the same decoder. It checks logits and compares the committed and untouched target KV rows across all layers. This checks path handling, not equivalence to an independent attention implementation.
-- `scripts/precision.sh --receipt work/precision.json` compares native packed activations and same-input projections to software NVFP4 rounding and FP64 accumulation, then compares first-position logits. A completed diagnostic is not a passed numerical qualification. See `logits.unchanged_strict_position_check` in the receipt.
+- `scripts/study.sh --profile tree --tokens 128 --receipt work/tree-paths.json` counts reroutes and replays the first selected leaf of each prompt as a linear path through the same decoder. It checks logits and compares the committed and untouched target KV rows across all layers. Use `tree-adaptive`, `tree-async` or `tree-verify` to compare the leaf-count histograms and path checks. This runs without a grammar worker; use the signed schema benchmark for constrained requests.
+- `scripts/precision.sh --positions --receipt work/positions.json` runs the independent software arithmetic replay on multiple short inputs and compares logits at each prefill position. It is diagnostic only. `scripts/qualify.sh --numerical --numerical-mode short --receipt work/short.json` still applies the original reference, top-1 and cosine requirements.
+- `scripts/precision.sh --receipt work/precision.json` compares native packed activations and same-input projections to software NVFP4 rounding, FP64 sums and four W4A16 arithmetic models. Separate first-token replays add the measured W4A16 geometry, staged W4A4 rounding and the 128-row centered normalization shape in turn. They read checkpoint weights independently, without feeding captured outputs back in. Check `same_input.w4a16_geometry_summary` for per-tactic differences and `logits.unchanged_strict_position_check` for the unmodified reference gate. A diagnostic match is not a numerical pass.
 
 ```sh
 scripts/qualify.sh --numerical --numerical-mode trace --receipt work/first-row.json

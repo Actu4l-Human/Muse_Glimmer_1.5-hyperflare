@@ -4,9 +4,202 @@ Measured on a single NVIDIA GB10 (SM121, Linux arm64) with [Bzzimmy's 30B NVFP4 
 
 ## What to use
 
-Keep the existing uncensored weights, BF16 KV, 2,048-token prefill and `control` as the single-user default. [Try `verify`](README.md#verification-width-and-assistant-projection) for a small, repeatable speed gain (about 1–2% on the matched mixed prompts). [Tree verification](#signed-single-user-results) had a larger upside but lost on some seeds and regressed on constrained JSON. **`fixed64` is the best tested Hyperflare compromise for four simultaneous users.** It more than doubled aggregate throughput on two matched workloads while retaining single-stream performance and passing the served checks. `adaptive` trades some of that gain for no re-export. For eight clients, the separate SGLang backend offered higher aggregate capacity but took longer on cold prompts.
+Keep the existing uncensored weights, BF16 KV, 2,048-token prefill and `control` as the single-user default. [Try `verify`](README.md#verification-width-and-assistant-projection) for a small, repeatable speed gain on short requests and code. For longer prose, [try `tree-verify`](#adaptive-tree-and-streaming-results): it led the 320-token mixed test and restored speculative decoding for constrained JSON. This is not true of the older synchronous `tree` export. **`fixed64` is the best tested Hyperflare compromise for four simultaneous users.** It more than doubled aggregate throughput on two matched workloads while retaining single-stream performance and passing the served checks. `adaptive` trades some of that gain for no re-export. For eight clients, the separate SGLang backend offered higher aggregate capacity but took longer on cold prompts.
 
 These are fixed-budget throughput tests, not completed answers per second. No tested single stream sustained 50 tok/s mixed. The coding subset cleared 60 tok/s in individual seed groups but not across both groups. No four-client profile sustained 100 tok/s on the original mix, and no cold 128K run reached the 70 s goal. Identical 8K repeats easily beat the 50% latency-reduction target. **Numerical parity is still open**, so the experiments did not replace the default.
+
+The [matched single-user comparison](#signed-single-user-comparison) found no reliable serving gain from the new MLP pipeline, streaming loads or context gate over their respective comparators. `verify` won all 16 paired requests against the surrounding controls. `tree-verify` still varied sharply on short outputs. For JSON extraction, [explicit field boundaries](#extended-constrained-output-checks) helped more than changing the inference profile.
+
+## Interpreting other GB10 reports
+
+- The [DGX Spark forum](https://forums.developer.nvidia.com/c/accelerated-computing/dgx-spark-gb10/719) links to the [Glimmer SGLang sweep](https://forums.developer.nvidia.com/t/393000). Its 53.1 tok/s at one client and **289.8 aggregate** at eight were for the **stock** target on greedy coding prompts with 512-token outputs. The [repository](https://github.com/AdrianBinDC/Muse-Glimmer-1.5-30B-NVFP4-SGLang-DGX-Spark) already supplies the image digest, eight drafts, BF16 KV, FlashInfer attention, 524,288-token limit and 0.70 static fraction used in our [separate comparison](README.md#optional-sglang-comparison). Its report of eight beating sixteen drafts is a concurrency result, not a reason to change Hyperflare's single-client depth. A [reply](https://forums.developer.nvidia.com/t/393000/2) suggests `flashinfer_cutlass` for SGLang prefill. It also lists a different image, draft count and memory fraction. Isolate the GEMM backend on the same image and cold prompt lengths before attributing any gain.
+- The [whole-box agent test](https://forums.developer.nvidia.com/t/392949) reports 10.9% fewer prompt tokens and 53 → 20 tool-search trips over **36 tasks**. The 8,454 calls belong to separate decision-model tests. Shortlisting is relevant to clients with many deferred tools, not to the speed of a Glimmer verification round. Measure total task time, success and missed tools before adding another resident model. Keep permissions independent of retrieval scores.
+- The [NemoChonk production report](https://forums.developer.nvidia.com/t/392992) separates cold prefill, long-context decode, aggregate capacity and per-stream speed. Its 550 tok/s at 96 streams is not a single-user rate, and its vLLM KV budget and Podman/systemd deployment are for a different model. No second model, daemon or network listener is needed to run the offline diagnostics.
+
+## Fixed-trajectory and context results
+
+### Identical verification inputs
+
+The [replay commands](README.md#fixed-trajectory-and-context-experiments) recorded four synthetic prompts (two code, two prose; seeds 9187–9190, 202–211 input tokens, 32-token stopping threshold). The 14 complete rounds committed **162** input rows; the last round can cross the threshold. Each run used the same candidate IDs, commit counts and trajectory digest. A separate untimed pass compared all **224** target rows, including rejected suffixes, with the natural `control` generation. Three timed replays per prompt yielded 42 CUDA event intervals per row below. Timers cover metadata, target forward and KV commit, **not** the assistant, sampler, prefill or server. These uncompiled TP1 graphs use heuristic plans, not the signed service's tuned plans.
+
+| Profile | Median ms/round | Min–max ms | Rounds bit-identical to control | Top-1 differences / 224 |
+|---|---:|---:|---:|---:|
+| control, recording | 91.06 | 89.00–102.39 | 14/14 | 0 |
+| verify | 82.36 | 80.75–94.61 | 14/14 | 0 |
+| mlp-pipeline | 82.80 | 81.08–94.66 | 14/14 | 0 |
+| matched | 91.43 | 89.45–106.38 | 0/14 | 3 |
+| matched-stream | 89.29 | 88.03–104.50 | 0/14 | 3 |
+| tree-verify | 81.41 | 80.00–93.77 | 0/14 | 7 |
+| tree-context | 81.96 | 80.36–91.56 | 0/14 | 7 |
+| control, closing replay | 91.66 | 89.51–107.48 | 14/14 | 0 |
+
+`verify` cut median target time by **9.55–10.15%** against the two controls. This is not an end-to-end speedup. `matched-stream` reduced the median by 2.34% vs **`matched`**. Those two agreed bit for bit on all 14 rounds, as did `tree-context` and `tree-verify` with linear masks. Both pairs **failed** the natural control check and returned nonzero. The matched pair pins target splits as well as assistant tactics; the tree pair still uses tree attention on a chain. Neither comparison establishes equivalence to control. The [independent multi-position study](#independent-multi-position-replay) tests a separate prefill path.
+
+### M16 MLP and selected branches
+
+`mlp-pipeline` stages NVFP4 scales asynchronously on the two compact K512 MLP projections. Both paths used the same real weights rotated across three layers, exceeding three times the 24 MiB L2. Five activation patterns per layer and shape, including boundary impulses and fused SwiGLU on down, gave **30/30 bitwise BF16 matches**. After four warmups, 21 shuffled graph timings per case gave the following per-projection latencies:
+
+| Projection | verify median (range), µs | mlp-pipeline median (range), µs | Change |
+|---|---:|---:|---:|
+| Gate/up, K6656 N39936 | 660.42 (658.09–718.43) | 662.13 (659.31–740.18) | +0.26% |
+| Fused down, K19968 N6656 | 363.31 (333.83–432.43) | 376.57 (339.63–453.38) | +3.65% |
+
+The new load path did not improve either median. The whole fixed target also took 0.54% longer than `verify` by median. Faster data movement in isolation cannot be assumed from the instruction choice.
+
+In the initial `tree-context` implementation, moving a leaf into its accepted position changed one top-1 prediction on the first reroute at seed 9190, round 34. No KV write violations were observed. Moving the same key/value across a masked attention tile reproduced BF16 differences in three isolated cases. The contextual kernel now gives each candidate its own query tile and puts the leaf in its **logical** reduction column. All 160 relocation cases across paged and ring history matched exactly. Earlier tree profiles are unchanged comparators, not covered by that guarantee.
+
+At a 32-token study budget, `tree-context` made no branches in 13 rounds. At 208, it branched in 150 of 153 eligible rounds, spent 541 rows on leaves and rerouted 20 times in 266 rounds (3.207 emitted tokens/round). One code prompt never branched. All **11 selected paths** across both budgets, including the previously failing reroute, matched linear replay through the same kernel on logits, hidden and assistant outputs, 90 accepted inputs and all 52 layers of committed and untouched KV. `tree-verify` rerouted 51 times in 250 rounds at 208 (3.324 tokens/round); its four sampled reroutes passed. These are different sampled trajectories, not exhaustive path or distribution checks. The eager harness admits 16 extra tokens to finish a round.
+
+### Signed single-user comparison
+
+Four new signed exports, each starting from the same 198 tuning decisions. `matched` and `matched-stream` had 28 graphs, `mlp-pipeline` and `tree-context` 30. One active client on four-slot exports, BF16 KV, 2,048 prefill, 15 drafts, low effort, temperature 1, top-p 0.95, top-k 64. Four matrices crossed 128 and 320 tokens with starting seeds 9187 and 16600. Each launch excluded one warmup, then made **one** pass over two code and two prose prompts. The second seed reversed candidate order; `control` ran first and last in every matrix. These are fewer repeats than in the [earlier adaptive tree sweep](#adaptive-tree-and-streaming-results); compare rates within each sweep.
+
+All **32 launches, 128 measured requests and 28,672 output tokens** passed budget, zero cached prompt tokens and unclamped sampling checks. No saved scheduler costs, disk or RAM prefix cache. All measured speculative rounds used width 16. Sampled SM clock 2,093 MHz; peak 68 °C. Eight requests per candidate per length, 16 for control. Wall tok/s pools generated tokens including reasoning over total burst time, including prefill. Range is across launches. Code and prose use their own request times. Server decode excludes the first token; GPU time and emitted tokens per round use the measured speculative counters. All requests stopped at the limit; **111/128 reached visible content**. These are not completed-answer rates.
+
+| Budget | Profile | Wall tok/s (range) | vs control | Code / prose | Server decode tok/s | GPU ms/round | Tokens/round |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 128 | control | 41.65 (35.35–50.71) | — | 52.38 / 34.57 | 43.26 | 88.59 | 3.83 |
+| | verify | 42.37 (35.98–51.53) | +1.74% | 53.48 / 35.09 | 44.03 | 87.03 | 3.83 |
+| | mlp-pipeline | 42.25 (35.89–51.35) | +1.43% | 53.10 / 35.08 | 43.88 | 87.33 | 3.83 |
+| | matched | 41.65 (35.33–50.71) | −0.01% | 52.43 / 34.54 | 43.22 | 88.67 | 3.83 |
+| | matched-stream | 41.70 (35.41–50.70) | +0.12% | 52.53 / 34.57 | 43.29 | 88.53 | 3.83 |
+| | tree-verify | 43.31 (41.65–45.12) | +3.99% | 54.22 / 36.06 | 45.04 | 86.38 | 3.89 |
+| | tree-context | 41.14 (36.88–46.52) | −1.22% | 52.81 / 33.70 | 42.72 | 86.44 | 3.69 |
+| 320 | control | 34.11 (31.33–37.53) | — | 57.26 / 24.29 | 34.50 | 88.94 | 3.07 |
+| | verify | 34.80 (31.87–38.33) | +2.04% | 58.44 / 24.78 | 35.22 | 87.49 | 3.08 |
+| | mlp-pipeline | 34.57 (31.75–37.95) | +1.37% | 58.00 / 24.63 | 34.98 | 87.78 | 3.07 |
+| | matched | 34.01 (31.22–37.36) | −0.28% | 57.15 / 24.21 | 34.40 | 89.24 | 3.07 |
+| | matched-stream | 34.00 (31.31–37.20) | −0.31% | 57.25 / 24.18 | 34.40 | 89.03 | 3.06 |
+| | tree-verify | 38.49 (36.42–40.81) | +12.84% | 56.94 / 29.07 | 39.01 | 86.74 | 3.38 |
+| | tree-context | 37.07 (33.53–41.45) | +8.69% | 54.79 / 28.01 | 37.55 | 86.89 | 3.26 |
+
+- **`verify` beat the mean time of its two surrounding controls on 16/16 paired requests.** `mlp-pipeline` lost to `verify` by 0.30% and 0.66% at 128 and 320. It won just 1/16 pairs. `matched-stream` vs `matched` was +0.13% and −0.03%. Neither new kernel justified a switch.
+- **`tree-verify` was best for longer prose**, +19.68% vs control there but −0.56% for code. The 320-token mix gained 9.12% and 16.16% in the two groups, using 9.32% fewer rounds and 2.48% less GPU time per round overall. At 128 the result swung from **−10.89% to +17.73%**. Even the two controls at 320/9187 differed (377 vs 380 rounds). A common seed is not a fixed trajectory.
+- **`tree-context` did not reliably preserve the short path's performance.** Despite branching being disabled at 128, it still used different attention arithmetic than `control`. It lost to `tree-verify` by 5.01% at 128 and 3.68% at 320 overall. At 320 one request had no visible answer. Eligibility, branch use and the attention layout differ, so this does not isolate a routing-only effect.
+
+Nsight was separate from throughput. For the most frequent graph, all seven profiles used the same 21 draft projection grids: five each with split-K 2/4/1/2 for QKV/output/gate-up/down and one vocabulary projection with split 1. Only `matched-stream` switched the 52 QKV/gate and 52 attention-output kernels **after** the draft walk to streaming. In the matched traces (18 launches each), the median of their per-launch sum fell **12.719 → 12.073 ms**, but the unchanged MLP also fell 55.832 → 54.073 ms. `control` attention took 12.183 ms. Trace variation is large enough to make a kernel-only attribution unsafe. The 104 compact MLP calls totaled 52.184 ms on `verify` vs 53.706 ms with the pipeline. `tree-context` ran 52 attention/merge pairs plus both sampling kernels, including when the planner was restricted to a chain.
+
+### Extended constrained-output checks
+
+With the same seven signed cores, the nine behavioral cases per profile passed **63/63** at seed 9187. These include a named tool, integer formulas, calendar arithmetic, strict JSON, two retrieval prompts and a chained lookup at 1,024 prompt tokens. No blanks, errors or truncations. This small check alone missed a repeatable extraction error.
+
+The separate `schema-suite` used seeds 9190 and 9191, a 1,024-token ceiling, and six strict schemas/tasks. Each task had its own cache namespace, primed once at seed 9192. **42/42 primes** were exact and excluded. With each timed seed the case and fresh/reuse order reversed. Every one of 84 fresh requests had zero cached tokens and all 84 reuses reported the full 262–322 token prompt cached. Speculation was active on all timed requests.
+
+| Task | Schema valid | Exact fresh | Exact reused |
+|---|---:|---:|---:|
+| Original station extraction | 28/28 | 14/14 | 7/14 |
+| Station with explicit field boundary | 28/28 | 14/14 | 14/14 |
+| Dispatch code with similar distractors | 28/28 | 14/14 | 14/14 |
+| Nested signed reading and boolean | 28/28 | 14/14 | 14/14 |
+| Ordered array with repeats | 28/28 | 14/14 | 14/14 |
+| Stock reconciliation | 28/28 | 14/14 | 14/14 |
+
+All seven profiles scored **23/24 exact**. The matrix exited 1: all seven failures were wrong `station` values on the **same reused seed 9191**. The original test remains unchanged. Specifying that only the proper name before “station” belongs in the field, preserving case and excluding the word itself, eliminated the observed misses in the paired variant. This is evidence for making extraction boundaries explicit, **not** seven independent failures, proof of cache corruption or a general accuracy gain. Continue to check exact values separately from the schema.
+
+Across all 84 pairs, median reused-minus-fresh wall time was **−215 ms**, with 76 faster reuses. Median server prefill changed by −213 ms and server decode by −0.5 ms. First streamed content or reasoning arrived 216 ms earlier by median; no separate first-token frames were observed. Completion lengths varied.
+
+### Repeating the signed runs
+
+Use a free loopback port with the managed service stopped. Prepare missing profiles first with `scripts/prepare.sh --profile NAME`. Run the [offline verification studies](README.md#fixed-trajectory-and-context-experiments) and `scripts/profile.sh NAME NEW_DIRECTORY` separately from these uninstrumented comparisons. The last command returns nonzero for any wrong field even if all JSON is valid.
+
+```sh
+export HOST=127.0.0.1 PORT=18991 PARALLEL=1 HF_HUB_OFFLINE=1 PREPARE=0
+export PREFIX_CACHE_MEMORY_GIB=0 PREFIX_CACHE_DISK_GIB=0
+forward=control,matched,matched-stream,verify,mlp-pipeline,tree-verify,tree-context,control
+reverse=control,tree-context,tree-verify,mlp-pipeline,verify,matched-stream,matched,control
+profiles=control,verify,mlp-pipeline,matched,matched-stream,tree-verify,tree-context
+matrix() { scripts/benchmark-matrix.sh --clients 1 --no-scheduler-cost-cache "$@"; }
+mixed() { matrix --profiles "$1" --modes decode --tokens "$2" --seed "$3" --scheduler-detail --reps 1; }
+mixed "$forward" 128 9187
+mixed "$reverse" 320 16600
+mixed "$reverse" 128 16600
+mixed "$forward" 320 9187
+matrix --profiles "$profiles" --modes quality --sizes 1024 --answer-tokens 1024 --seed 9187 --reps 1
+matrix --profiles "$profiles" --modes schema-suite --answer-tokens 1024 --seed 9190 --reps 2
+```
+
+## Adaptive tree and streaming results
+
+Four new [signed exports](README.md#adaptive-trees-and-streaming-projections), same checkpoint pair and four-slot export geometry as `control`. One active request, low effort, temperature 1, top-k 64, top-p 0.95, no CPU/disk prefix cache or saved scheduler costs. Each export started with the same 198 tuning records. `tree-adaptive` and `tree-async` kept those records and 28 graphs. `tree-verify` added four records and two graphs; `stream` added one record and kept 28 graphs. The [arithmetic study](#software-replay-of-the-first-position) was separate from these serving experiments.
+
+### Mixed generation
+
+Each length used both starting seeds, 9187 and 16600. Two repetitions per seed, each with two code and two prose prompts. Profiles ran in opposite orders between lengths, bracketed by two `control` runs per group. Across all four matrices, **32 launches, 256 timed requests, 57,344 generated tokens**. One excluded warmup per launch. All timed requests reached the limit with zero cached prompt tokens and no sampling clamps. All speculative rounds used width 16. Sampled SM clocks: 2,086–2,093 MHz, peak 74 °C.
+
+Wall rates divide generated tokens (including reasoning) by timed burst seconds, including prefill. The median and range use whole repetitions; code and prose use their own stream times. Server decode excludes the first token. GPU time and emitted tokens use observed speculative rounds. Each candidate below has 16 requests per length, `control` has 32. Comparisons use these contemporaneous controls, not rates from previous runs.
+
+| Budget | Profile | Wall tok/s | vs control | Median (range) | Code / prose | Server decode tok/s | GPU ms/round | Tokens/round |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 128 | control | 40.13 | — | 39.79 (34.54–49.51) | 50.05 / 33.50 | 41.63 | 90.68 | 3.78 |
+| | verify | 40.84 | +1.77% | 40.57 (35.24–50.41) | 51.11 / 34.01 | 42.42 | 88.84 | 3.77 |
+| | tree | 39.82 | −0.77% | 38.79 (37.91–44.44) | 46.47 / 34.84 | 41.33 | 89.19 | 3.69 |
+| | tree-adaptive | 40.57 | +1.10% | 41.42 (36.58–43.59) | 47.49 / 35.41 | 42.12 | 89.13 | 3.76 |
+| | tree-async | 40.45 | +0.80% | 41.14 (36.57–43.66) | 47.31 / 35.33 | 42.05 | 89.12 | 3.75 |
+| | tree-verify | 40.89 | +1.88% | 41.68 (36.81–44.14) | 47.74 / 35.76 | 42.49 | 88.19 | 3.75 |
+| 320 | control | 32.96 | — | 32.66 (30.56–36.69) | 51.96 / 24.14 | 33.35 | 91.06 | 3.04 |
+| | verify | 33.60 | +1.92% | 33.30 (31.23–37.08) | 53.03 / 24.59 | 34.00 | 89.24 | 3.03 |
+| | tree | 36.27 | +10.03% | 36.64 (34.05–37.96) | 53.00 / 27.57 | 36.75 | 89.59 | 3.29 |
+| | tree-adaptive | 36.14 | +9.63% | 36.33 (32.95–39.61) | 51.57 / 27.81 | 36.61 | 89.70 | 3.28 |
+| | tree-async | 36.02 | +9.29% | 36.21 (33.19–39.02) | 51.41 / 27.73 | 36.50 | 89.96 | 3.28 |
+| | tree-verify | 36.53 | +10.84% | 36.63 (33.55–39.94) | 52.20 / 28.10 | 37.02 | 88.71 | 3.28 |
+
+- **Longer outputs:** `tree-verify` beat `control` by 6.82% and 14.86% in the two seed groups. It used 1,554 rounds vs 1,680.5 on average for control, with 2.6% less GPU time per round. Prose gained 16.42%; code gained only 0.47%. The increase over the original `tree` was **0.73%**, not 10.84%. The sampler changes the generated trajectory.
+- **Shorter outputs:** `tree-verify` went from −3.62% to +7.59% between seeds and won only 7/16 requests vs the mean of the surrounding controls. `verify` won 15/16 at 128 and 16/16 at 320. Only 10/16 short `tree-verify`, 11/16 `verify` and 22/32 `control` requests reached visible content. All three reached visible content on every 320-token request. These are not completed-answer rates.
+- **What the combination added:** `tree-verify` and `tree-async` used the same number of rounds at both lengths. Compact verification improved throughput by 1.07% and 1.41%, winning 30/32 paired requests. The most frequent signed `tree-verify` graph in Nsight had 1,706 kernels, including planning, routing, 52 tree attention/merge pairs and 104 compact MLP projections. The extra short graphs did not account for the measured gains.
+- **Confidence budgeting:** relative to `tree`, `tree-adaptive` gained 1.88% at 128 and lost 0.36% at 320. In the four-prompt eager study each new tree used 425 leaves and rerouted 30 times in 132 rounds (3.879 tokens/round), versus 457 leaves and 32 reroutes in 131 rounds in the earlier `tree` study. Zero through four leaves occurred in 12, 5, 12, 16 and 87 rounds. Replaying the first reroute per prompt matched logits, hidden/assistant vectors and all 52 layers of committed KV, with no uncommitted changes (10 selected inputs per profile). This checks selected paths without a grammar worker, not distributional equivalence.
+
+### Structured output and behavior
+
+Strict JSON, seeds 9187–9191, 1,024-token ceiling. Each seed ran twice in alternating order, once with a new salt and once in the namespace of a separately graded prime. The prime was excluded. Every fresh request reported zero cached tokens, every reuse reported 262. Times are median wall seconds (range); rates are pooled server decode tok/s. Generation length varied, so compare both latency and rate.
+
+| Profile | Fresh seconds | Reused seconds | Decode fresh / reused | Exact fresh / reused |
+|---|---:|---:|---:|---:|
+| control | 2.33 (1.03–3.76) | 1.53 (1.10–2.63) | 68.69 / 69.61 | 4/5 · 4/5 |
+| tree | 10.21 (3.29–13.86) | 10.44 (8.09–13.33) | 11.53 / 11.50 | 4/5 · 4/5 |
+| tree-adaptive | 10.24 (3.29–13.92) | 10.45 (8.64–13.34) | 11.49 / 11.49 | 4/5 · 4/5 |
+| tree-async | 1.91 (1.59–2.12) | 1.91 (1.42–4.25) | 70.39 / 64.31 | 5/5 · 4/5 |
+| tree-verify | 1.88 (1.52–2.09) | 1.88 (1.43–4.17) | 72.75 / 65.42 | 5/5 · 4/5 |
+| verify | 2.30 (1.02–3.74) | 1.54 (1.08–2.59) | 69.50 / 70.30 | 4/5 · 4/5 |
+| stream | 2.26 (1.02–3.99) | 1.49 (1.13–2.47) | 66.10 / 68.42 | 5/5 · 4/5 |
+
+**Asynchronous grammar delivery restored speculation** on all 20 timed `tree-async` and `tree-verify` requests. Neither synchronous tree emitted any drafts. The parser evaluates only the primary chain; any constrained row disables rerouting for the round, even if a sibling was already computed. An all-allowed parser mask must still be distinct from no parser. The CUDA graph test covered a delayed mask, index zero, a restrictive mask and a return to unmasked replay.
+
+All 70 measured answers were valid JSON of the requested shape, but **59/70 were exact**. Every miss was the station value. Both async trees missed only the reused case at 9191. Every profile failed at least one exact check, so the schema matrix correctly exited 1. This small probe cannot establish better general accuracy. Separately, six profiles passed **72/72** served checks, including the named tool, arithmetic, JSON and retrieval at 1,024 and 8,192 prompt tokens, with no blanks, truncations or errors.
+
+### Streaming attention weights
+
+`stream` bypasses L1 for packed weights, requests early L2 eviction and moves some reads earlier. BF16 bits matched stock for the two 16-row target shapes, including 16-byte-offset weights, plus the output projection's reciprocal calibration and strided/15-row fallbacks. Four warmups, 21 shuffled graph samples per case. Each cell shows median **stock → stream** µs per projection. The 128 MiB read/write passes were outside the timers. Back-to-back is not necessarily resident: QKV/gate alone exceeds the 24 MiB L2.
+
+| Projection | Back-to-back | After write | After read | Rotating layers |
+|---|---:|---:|---:|---:|
+| QKV/gate | 126.91 → 129.02 | 193.47 → 192.32 | 153.92 → 153.70 | 133.37 → 134.49 |
+| Output | 30.72 → 30.72 | 140.22 → 113.06 | 74.72 → 73.66 | 91.13 → 83.83 |
+
+A write can leave dirty lines and overstate the gain. Rotating actual packed weights over three QKV/gate or six output layers exceeded three L2 capacities without a synthetic flush. It saved **8.01%** on output but cost 0.84% on QKV/gate. All nine layer comparisons matched. Activation inputs were reused.
+
+Nsight confirmed 52 projections of each type **after** the draft walk. On the most frequent graph (18 launches each), the median sum of these 104 target kernels was 12.39 ms on `control`, 12.34 on `w4a16` and 11.95 on `stream`. Five assistant output projections **before** the walk used stock split-K 1 on `stream` instead of split-K 4 on the other two exports. This agrees with the different additional tuning decision. The signed comparison is not a change to just the target loads. Traces are diagnostic, never included in throughput.
+
+The two projection profiles ran only in the first two matrices. At 128/9187, wall rates were **41.65 / 41.83 / 39.02 tok/s** (`control` / `w4a16` / `stream`); GPU round times were 90.74 / 90.53 / 90.76 ms. At 320/16600 rates were **31.86 / 31.90 / 32.92**, with 91.03 / 91.00 / 91.08 ms per round. `stream` used 277 vs 258.5 control rounds at 128, and 841 vs 870 at 320. There was no repeatable whole-round saving.
+
+### Reproducing the comparisons
+
+Prepare the named profiles first. Stop serving and use a dedicated loopback port and fresh receipt directories. Run the schema command separately because an exact-value miss returns nonzero after the matrix completes.
+
+```sh
+export PARALLEL=1 PREPARE=0 HF_HUB_OFFLINE=1 PREFIX_CACHE_MEMORY_GIB=0 PREFIX_CACHE_DISK_GIB=0
+trial() { scripts/benchmark-matrix.sh --clients 1 --no-scheduler-cost-cache "$@"; }
+mixed() { trial --modes decode --reps 2 --scheduler-detail --tokens "$1" --seed "$2" --profiles "$3"; }
+mixed 128 9187 control,tree,tree-adaptive,tree-async,tree-verify,verify,w4a16,stream,control
+mixed 320 16600 control,stream,w4a16,verify,tree-verify,tree-async,tree-adaptive,tree,control
+mixed 128 16600 control,verify,tree-verify,tree-async,tree-adaptive,tree,control
+mixed 320 9187 control,tree,tree-adaptive,tree-async,tree-verify,verify,control
+trial --modes quality --sizes 1024,8192 --answer-tokens 1024 --reps 1 --seed 9187 \
+  --profiles control,tree-adaptive,tree-async,tree-verify,stream,verify
+trial --modes schema --reps 5 --answer-tokens 1024 --seed 9187 \
+  --profiles control,tree,tree-adaptive,tree-async,tree-verify,verify,stream
+```
+
+For separate diagnostic runs, use `scripts/study.sh --profile NAME --tokens 128 --receipt work/NAME-paths.json` for each new tree, `scripts/projections.sh --profile stream --receipt work/stream.json` for rotation, and `scripts/profile.sh NAME work/NAME-nsys` for `tree-verify`, `stream`, `w4a16` and `control`. Choose unused output paths.
 
 ## GB10 tree, projection, fusion and sampling trials
 
@@ -527,6 +720,48 @@ Run `scripts/precision.sh --receipt work/precision.json` with the server stopped
 - **Full trajectory:** the separate one-row Transformers replay with exact-threshold software packing, FP64 dots and single BF16 rounding selected token **1890** versus native **2084**, cosine **0.981584**. It shares non-projection operations with Transformers. The unchanged strict five-row comparison still selected **2182** versus **2084**, cosine **0.980453**. Both miss the 0.99 and top-1 requirements. The staged packing result above is a same-input comparison, not a new passing trajectory.
 
 One GB10 run took 102.4 s for the paired checkpoint reads and comparisons, 96.2 s for the independent reference and 96.4/99.1 s for the pinned five-/one-row references, including weight I/O. The warmed native observation took a median 157.6 ms (155.3–159.0 ms), including request reset and transfer. These are diagnostic costs, **not** decode rates or a kernel speed comparison.
+
+### Software replay of the first position
+
+The extended `scripts/precision.sh` study tested four W4A16 accumulation models against the same BF16 inputs. It used checkpoint data and the prepared geometry, not the b12x projection kernels. The best fit was a [published H100/B200-style arithmetic hypothesis](https://arxiv.org/abs/2512.07004v2): group 16 products, align unnormalized products and the previous accumulator to a common exponent with 25 fractional bits, truncate toward zero, and truncate the sum to FP32. Dense and vocabulary projections use different K orders and reductions.
+
+| W4A16 model | BF16 mismatches | Previously wrong values fixed | New mismatches |
+|---|---:|---:|---:|
+| Previous FP64 dot, FP32 epilogue | 951 | — | — |
+| FP64 within each warp partition | 953 | 0 | 2 |
+| K16 nearest-even | 952 | 45 | 46 |
+| K16 truncate toward zero | 84 | 934 | 67 |
+| K16 with 25-bit alignment and truncation | **0** | **951** | **0** |
+
+The last model matched all **1,000,768** output values across 261 sites: 697 former differences in QKV/gate, 227 in output projections and 27 in the vocabulary head. Independently packing W4A4, deriving its gain from checkpoint scales and staging the FP32 epilogue also matched **2,422,784** values across 156 MLP sites. This is a fit on this input and launch geometry, not a general GB10 arithmetic specification. In a separate 128×128 BF16 `torch.mm` probe the same model reproduced all FP32 results at K=16 but not at K=32 or 128.
+
+The one-token replays then read the checkpoint again, without feeding native activations, projection outputs or KV into Transformers. Each step adds one arithmetic change. The baseline below is uncompiled native prefill (top-1 2084).
+
+| Diagnostic trajectory | Top-1 | Cosine vs native | Max absolute logit error |
+|---|---:|---:|---:|
+| Exact thresholds, FP64 dots | 1890 | 0.981584 | 5.0391 |
+| Add W4A16 geometry and 25-bit alignment | 198 | 0.983804 | 5.1250 |
+| Add staged W4A4 arithmetic | 198 | 0.981356 | 5.0469 |
+| Also run centered norms on 128 rows, selecting row zero | 2084 | 1.000000 | 0 |
+
+The last replay matched **every first-position logit**. The FP64 vector report counts zero different values; the ordinary FP32 cosine calculation returns 0.999980 even for this equal pair. No extra causal tokens were introduced. The three geometry-aware forwards took 100.2, 99.5 and 96.7 seconds including weight reads; these are offline diagnostics, not serving paths.
+
+**The strict qualification still fails.** Native prefill vs the unchanged five-row reference was 2084 vs 2182, cosine 0.980453, below 0.99. Reproducing the native computation on one input explains how the discrepancy can arise. It does not establish which arithmetic is more accurate or qualify the compiled speculative graphs.
+
+### Independent multi-position replay
+
+`scripts/precision.sh --positions --receipt work/positions.json` repeated the uncompiled target prefill with 128 prepared rows, then ran two separate Transformers passes per prompt: the original pinned NVFP4 reference and a software replay using the measured W4A16 geometry, 25-bit accumulation hypothesis, staged W4A4 arithmetic and padded norms. Neither reference consumed native activations or KV. The earlier native logits were **reprojected** from their real prefill hidden rows with the prepared one-row head. Only the last position is directly emitted. For each probe all three warmed terminal observations, the instrumented terminal and its reprojection agreed exactly.
+
+| Compared to native prefill | Prompt length | Exact logit vectors | Same top-1 | Same top-1 and cosine ≥ 0.99 | Min cosine |
+|---|---:|---:|---:|---:|---:|
+| Pinned reference | 5 | 0/5 | 4/5 | 4/5 | 0.980453 |
+| Software replay | 5 | 1/5 | 5/5 | 4/5 | 0.989704 |
+| Pinned reference | 8 | 0/8 | 8/8 | 6/8 | 0.976045 |
+| Software replay | 8 | 1/8 | 6/8 | 6/8 | 0.990352 |
+
+The software replay matched **all 1,147 components and every logit at the first position of both prompts**. At all 11 later positions, the first unequal component was the **layer-zero attention output**. The incoming Q, K and V still matched. The first differences had maximum absolute errors of 0.0625–0.1875, with cosine at least 0.999889. This localizes the first discrepancy; it does not identify the exact arithmetic operation. On the eight-token train prompt the replay's top-1 differed at positions 4 and 7, both with tied leading replay logits. The original reference and native top-1 agreed there.
+
+The unchanged reference still misses the original first-position test (2182 vs 2084) and falls below 0.99 on the first two train positions. The table uses the existing FP32 gate cosine; exactness uses elementwise differences. This is a diagnostic, not an update to the strict prefill/decode qualification. The diagnostic took 421.9 seconds including checkpoint reads and transfers, excluding snapshot verification. Neither reference is a serving benchmark.
 
 ### SM121 projection replay
 

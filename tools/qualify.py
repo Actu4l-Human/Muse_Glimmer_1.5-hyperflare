@@ -167,6 +167,18 @@ def schema(properties):
             'required': list(properties), 'additionalProperties': False}
 
 
+def station_case(backend):
+    response = {'station': 'Kestrel', 'count': 4, 'ready': False}
+    prompt = ('Kestrel station has four crates but is not ready. Reply only with a JSON object '
+              'with keys station (string), count (integer), and ready (boolean).')
+    if backend != 'hyperflare':
+        return Case('plain-json', prompt, 'json', response)
+    options = {'response_format': {'type': 'json_schema', 'json_schema': {
+        'name': 'status', 'strict': True, 'schema': schema({'station': 'string', 'count': 'integer',
+                                                           'ready': 'boolean'})}}}
+    return Case('schema', prompt, 'json', response, options)
+
+
 def make_cases(seed, sizes, *, quick, backend):
     rng = random.Random(seed)
     divisor, factor, offset, deduction = (rng.randrange(3, 8), rng.randrange(3, 9),
@@ -191,14 +203,8 @@ def make_cases(seed, sizes, *, quick, backend):
     if not quick:
         cases.append(Case('calendar-math', 'A 72-minute event starts at 23:38. At what time does it '
                           'end, on a 24-hour clock? Reply only with HH:MM.', 'exact', '00:50'))
-    response = {'station': 'Kestrel', 'count': 4, 'ready': False}
-    format_options = {'response_format': {'type': 'json_schema', 'json_schema': {
-        'name': 'status', 'strict': True, 'schema': schema({'station': 'string', 'count': 'integer',
-                                                           'ready': 'boolean'})}}}
-    json_prompt = ('Kestrel station has four crates but is not ready. Reply only with a JSON object '
-                   'with keys station (string), count (integer), and ready (boolean).')
+    cases.append(station_case(backend))
     if backend == 'hyperflare':
-        cases.append(Case('schema', json_prompt, 'json', response, format_options))
         # Flare 0.7.7 rejects strict:true for Glimmer's ATEM syntax. Require the named
         # function and validate the complete argument object in grade() instead.
         cases.append(Case('named-tool', 'Use the room tool to reserve a room in Oslo for three '
@@ -211,8 +217,6 @@ def make_cases(seed, sizes, *, quick, backend):
                               'tool_choice': {'type': 'function', 'function': {'name': 'reserve_room'}},
                               'parallel_tool_calls': False,
                           }))
-    else:
-        cases.append(Case('plain-json', json_prompt, 'json', response))
     for size in sizes:
         for style in ('literal', 'paraphrased'):
             records, decoys, clues, codes = retrieval_keys(rng, style)

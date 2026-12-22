@@ -28,8 +28,12 @@ VOCABULARY_GRIDS = frozenset((202048 + tile - 1) // tile for tile in (16, 32, 64
 
 
 def region(name, grid_x):
+    if 'GlimmerGB10StreamW4A16Kernel' in name:
+        return 'stream_w4a16'
     if 'GlimmerGB10W4A16Kernel' in name:
         return 'gb10_w4a16'
+    if 'GlimmerMlpPipelineDenseGemmKernel' in name:
+        return 'mlp_pipeline'
     if 'GlimmerK512DenseGemmKernel' in name:
         return 'compact_k512'
     if 'DenseGemmKernel' in name:
@@ -68,7 +72,7 @@ def region(name, grid_x):
 
 
 def launch(nodes):
-    markers = {name: (start, stop) for _, start, stop, name, _ in nodes if name in (WALK, TARGET, COMMIT)}
+    markers = {row[3]: row[1:3] for row in nodes if row[3] in (WALK, TARGET, COMMIT)}
     if WALK not in markers:
         return None
     if len(markers) != 3:
@@ -77,7 +81,8 @@ def launch(nodes):
     end = start
     gaps = 0
     groups = Counter()
-    for _, a, b, name, grid_x in nodes:
+    for row in nodes:
+        _, a, b, name, grid_x = row[:5]
         gaps += max(0, a - end)
         end = max(end, b)
         groups[region(name, grid_x)] += b - a
@@ -88,14 +93,32 @@ def launch(nodes):
                 verification=commit - target, tail=end - commit, no_kernel=gaps, **groups)
 
 
+def projection_grids(nodes):
+    # The draft and target can share shape and kernel. The selector walk and
+    # target softmax delimit the two stages; exclude post-commit projections.
+    phase = 'draft'
+    totals = defaultdict(list)
+    for _, start, end, name, x, y, z in nodes:
+        if name == WALK:
+            phase = 'target'
+        if name == TARGET:
+            break
+        kernel = region(name, x)
+        if kernel in ('nvfp4_multirow', 'vocabulary_gemv', 'stream_w4a16', 'gb10_w4a16',
+                      'dense_gemm', 'compact_k512', 'mlp_pipeline'):
+            totals[phase, kernel, x, y, z].append(end - start)
+    return {(*key, len(times)): sum(times) for key, times in totals.items()}
+
+
 def summarize(db):
     # Correlation IDs are process-local, and graph IDs can vary across launches of Flare.
-    sql = '''SELECT globalPid, contextId, correlationId, graphNodeId, start, end, s.value, gridX
+    sql = '''SELECT globalPid, contextId, correlationId, graphNodeId, start, end, s.value, gridX, gridY, gridZ
              FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON s.id = k.shortName
              WHERE graphNodeId != 0 ORDER BY globalPid,contextId,correlationId,start'''
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='CUPTI_ACTIVITY_KIND_KERNEL'").fetchone():
         raise ValueError('missing CUDA kernel activity; use scripts/profile.sh for node-level tracing')
     graphs = defaultdict(list)
+    grids = defaultdict(lambda: defaultdict(list))
     counts = {}
     for (pid, context, _), items in groupby(db.execute(sql), key=lambda row: row[:3]):
         nodes = [row[3:] for row in items]
@@ -103,7 +126,9 @@ def summarize(db):
         if values:
             key = pid, context, min(row[0] for row in nodes), len(nodes)
             if key not in counts:
-                counts[key] = Counter(region(name, grid) for _, _, _, name, grid in nodes)
+                counts[key] = Counter(region(row[3], row[4]) for row in nodes)
+            for grid, ns in projection_grids(nodes).items():
+                grids[key][grid].append(ns)
             graphs[key].append(values)
     if not graphs:
         raise ValueError('no speculative node activity; use --trace=cuda --cuda-graph-trace=node')
@@ -113,6 +138,9 @@ def summarize(db):
         keys = set().union(*(run.keys() for run in runs))
         result.append(dict(first_node_id=node, kernels_per_launch=size, launches=len(runs),
                            kernel_counts=counts[key],
+                           projection_grids=[dict(phase=phase, kernel=kernel, grid=[x, y, z], count=count,
+                                                  launches=len(samples), median_sum_us=median(samples) / 1000)
+                                             for (phase, kernel, x, y, z, count), samples in grids[key].items()],
                            median_span_ms=median(row['span'] for row in runs) / 1e6,
                            mean_ms={key: mean(row.get(key, 0) for row in runs) / 1e6 for key in keys}))
     return result

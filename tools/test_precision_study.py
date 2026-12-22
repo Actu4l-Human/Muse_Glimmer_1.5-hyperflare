@@ -53,6 +53,19 @@ class PrecisionStudyTests(unittest.TestCase):
         self.assertEqual(ideal.packed[0].item(), 0x27)
         self.assertEqual(staged.packed[0].item(), 0x17)
 
+    def test_staged_mlp_recomputes_scale_and_pack_without_observed_buffers(self):
+        import torch
+        from precision_study_math import staged_mlp
+
+        # Only the second lane contributes. At this scale boundary the staged
+        # pack selects 0.5 × 8/512, while the ideal pack selects 1 × 7/512.
+        values = torch.tensor([9 / 1024, 9 / 8192] + [0.] * 14, dtype=torch.bfloat16).view(1, 1, -1)
+        part = SimpleNamespace(packed=torch.tensor([[0x20] + [0] * 7], dtype=torch.uint8),
+                               scales=torch.tensor([[0x38]], dtype=torch.uint8),
+                               weight_scale_2=torch.tensor([10.]), input_scale=torch.tensor([.1]))
+        self.assertEqual(staged_mlp(values, part).tolist(), [[[4 / 512]]])
+        self.assertEqual(independent_linear(values, part).tolist(), [[[7 / 512]]])
+
     def test_native_capture_reads_only_row_zero_and_counts_nibbles(self):
         import torch
 
@@ -123,12 +136,14 @@ class PrecisionStudyTests(unittest.TestCase):
             'fp64_ideal_pack_ideal_alpha': row(3.),
             'fp64_ideal_pack_native_alpha': row(2.),
             'fp64_staged_pack_native_alpha': row(1.),
+            'staged_pack_fp32_epilogue': row(1.125).float(),
             'fp64_pinned_pack_native_alpha': row(1.5),
         })
         self.assertEqual(metrics['native_bf16_vs_rounded_fp64_same_pack_and_alpha']['different_values'], 0)
         self.assertEqual(metrics['fp64_same_native_alpha_pack_error']['ideal']['max_absolute_error'], 1.)
         self.assertEqual(metrics['fp64_same_native_alpha_pack_error']['pinned']['max_absolute_error'], .5)
         self.assertEqual(metrics['fp64_same_ideal_pack_alpha_error']['max_absolute_error'], 1.)
+        self.assertEqual(metrics['native_bf16_vs_staged_pack_fp32_epilogue']['max_absolute_error'], .125)
 
     def test_projection_distinguishes_activation_quantization_from_w4a16(self):
         import torch
@@ -225,6 +240,9 @@ class W4A16ReferenceTests(unittest.TestCase):
         impulses = {0: 2 ** 26, 16: 1, 32: -2 ** 26}
         self.assertEqual(run(impulses, dense), [1., 0., 0., 0.])
         self.assertEqual(run(impulses, head), [1., 1., 1., 0.])
+        # A large cancelling pair in the next instruction truncates the carried
+        # unit too, not just the two new products.
+        self.assertEqual(run({0: 1, 16: 2 ** 26, 17: -2 ** 26}, dense), [1., 1., 1., 0.])
         # Each half-unit is truncated toward zero on alignment, before the sum.
         self.assertEqual(run({0: 2 ** 25, 16: -.5, 17: -.5, 32: -2 ** 25}, head), [-1., -1., -1., 0.])
         # 1.5 * (1.5 * 2**25) has normalized exponent 26 but operand-exponent

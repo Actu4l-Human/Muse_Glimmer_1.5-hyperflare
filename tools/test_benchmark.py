@@ -64,6 +64,40 @@ class BenchmarkTests(unittest.TestCase):
                 self.assertTrue(report['checks']['full_token_budget'])
                 self.assertEqual(report['passed'], cached == 0)
 
+    def test_schema_pairs_exclude_prime_and_separate_shape_from_exact_value_and_cache_hit(self):
+        calls = []
+        baseline = {(benchmark.CLAMP, (key,)): 0 for key in benchmark.SAMPLING}
+
+        class Endpoint:
+            backend = 'hyperflare'
+            model = 'local-test'
+
+            def check_sampling(self, parameters):
+                pass
+
+            def chat(self, messages, *, seed, cache_salt, response_format, **kwargs):
+                calls.append((seed, cache_salt, response_format['json_schema']['strict']))
+                content = '{"station":"Kestrel","count":4,"ready":false}'
+                if len(calls) == 3:
+                    content = content.replace('Kestrel', 'private value')
+                elif len(calls) == 4:
+                    content = content.replace('false', '0')
+                return fake_reply(cached=80 if len(calls) == 3 else 0, content=content) | {'tool_calls': []}
+
+        with patch('benchmark.Client', return_value=Endpoint()), patch('benchmark.gpu_sample', return_value={}), \
+                patch('benchmark.scrape', return_value=baseline):
+            report = benchmark.run(args('--mode', 'schema', '--reps', '2', '--seed', '10'))
+        self.assertEqual([seed for seed, _, strict in calls if strict], [12, 10, 10, 11, 11])
+        self.assertEqual([salt == calls[0][1] for _, salt, _ in calls], [True, False, True, True, False])
+        self.assertNotEqual(calls[1][1], calls[4][1])
+        grades = report['grading']['cases']
+        self.assertEqual([row['schema_valid'] for row in grades], [True, True, False, True])
+        self.assertEqual([row['exact'] for row in grades], [True, False, False, True])
+        self.assertEqual([row['cache_observed'] for row in grades], [True, True, False, True])
+        self.assertFalse(report['passed'])
+        self.assertNotIn('private value', str(report))
+        self.assertNotIn(calls[0][1], str(report))
+
     def test_truncated_reasoning_is_not_a_completed_answer(self):
         rows = [benchmark.measurement(fake_reply(content='   ') | {'finish': 'length'}),
                 benchmark.measurement(fake_reply(content='partial') | {'finish': 'length'}),

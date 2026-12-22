@@ -5,12 +5,10 @@ from pathlib import Path
 import sys
 import tempfile
 
-import depth
 import experimental
-import gb10
 from prepare import configure
+from profiles import PROFILES
 import single_user
-import tuned
 
 
 @contextmanager
@@ -22,12 +20,12 @@ def gpu_config(state, profile):
         raise RuntimeError('recipe already imported before diagnostic selection')
     with tempfile.TemporaryDirectory(dir=state, prefix='.diagnostic-') as staging:
         if profile != 'control':
-            if profile in gb10.OVERLAYS or profile in tuned.INPUTS or profile in depth.INPUTS:
-                overlay = gb10 if profile in gb10.OVERLAYS else depth if profile in depth.INPUTS else tuned
+            if profile in single_user.VARIANTS:
+                single_user.build(profile, site / 'hyperflare_recipes', Path(staging) / 'hyperflare_recipes')
+            else:
+                overlay = PROFILES[profile].exporter()
                 overlay.identity(profile)
                 overlay.build(profile, site, Path(staging))
-            else:
-                single_user.build(profile, site / 'hyperflare_recipes', Path(staging) / 'hyperflare_recipes')
             sys.path.insert(0, staging)
         try:
             from ignition.cli.config import Configuration

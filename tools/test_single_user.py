@@ -96,6 +96,15 @@ class TraceTests(unittest.TestCase):
         values = graph_trace.launch(nodes)
         self.assertEqual((values['dense_gemm'], values['compact_k512'], values['target']), (5, 3, 8))
 
+    def test_projection_grid_separates_identical_widths_before_and_after_walk(self):
+        nodes = [(1, 0, 3, 'NVFP4MultiRow', 104, 4, 1), (2, 3, 4, graph_trace.WALK, 1, 1, 1),
+                 (3, 4, 6, 'NVFP4MultiRow', 104, 4, 1), (4, 6, 9, 'NVFP4MultiRow', 104, 4, 1),
+                 (5, 9, 17, 'GlimmerMlpPipelineDenseGemmKernel', 624, 1, 1),
+                 (6, 17, 18, graph_trace.TARGET, 1, 1, 1), (7, 18, 19, 'NVFP4MultiRow', 104, 2, 1)]
+        self.assertEqual(graph_trace.projection_grids(nodes), {
+            ('draft', 'nvfp4_multirow', 104, 4, 1, 1): 3, ('target', 'nvfp4_multirow', 104, 4, 1, 2): 5,
+            ('target', 'mlp_pipeline', 624, 1, 1, 1): 8})
+
     def test_graph_only_trace_cannot_be_reported_as_kernel_timings(self):
         db = sqlite3.connect(':memory:')
         self.addCleanup(db.close)
@@ -109,13 +118,14 @@ class TraceTests(unittest.TestCase):
         self.addCleanup(db.close)
         db.executescript('''CREATE TABLE StringIds(id INTEGER, value TEXT);
             CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL(globalPid INTEGER, contextId INTEGER, correlationId INTEGER,
-                graphNodeId INTEGER, start INTEGER, end INTEGER, shortName INTEGER, gridX INTEGER);''')
+                graphNodeId INTEGER, start INTEGER, end INTEGER, shortName INTEGER,
+                gridX INTEGER, gridY INTEGER, gridZ INTEGER);''')
         db.executemany('INSERT INTO StringIds VALUES(?,?)', enumerate(
             (graph_trace.WALK, 'NVFP4MultiRow', graph_trace.TARGET, graph_trace.COMMIT)))
         for pid, duration in ((1, 1000000), (2, 2000000)):
             # The tuned control and heuristic one-slot graph use different N tiles.
             grid = 3157 if pid == 1 else 6314
-            db.executemany('INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES(?,1,42,?,?,?,?,?)',
+            db.executemany('INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES(?,1,42,?,?,?,?,?,1,1)',
                            [(pid, i + 1, i * duration, (i + 1) * duration, i, grid) for i in range(4)])
         runs = graph_trace.summarize(db)
         self.assertEqual(sorted(r['median_span_ms'] for r in runs), [4., 8.])

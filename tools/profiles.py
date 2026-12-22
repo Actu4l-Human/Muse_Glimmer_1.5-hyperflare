@@ -5,8 +5,10 @@ import json
 import os
 
 import bootstrap
+import branches
 import depth
 import gb10
+import verification
 from checkpoint import ASSISTANT, MODEL_ID
 from single_user import VARIANTS
 from tuned import INPUTS as TUNED
@@ -30,13 +32,17 @@ class Profile:
     def slots(self):
         return 1 if self.experiment in VARIANTS else MAX_ACTIVE
 
+    @property
+    def extra_widths(self):
+        return self.experiment in ('verify', 'tree-verify', 'tree-context', 'mlp-pipeline')
+
     def flags(self):
         args = ['--gpus', '0', '--compile-workers', '2', '--max-concurrency', str(self.slots),
                 '--prefill-chunk-size', str(self.chunk)]
         if self.slots == 1:
             # Freeze the heuristic policy across A/Bs instead of racing independent GEMM tactics.
             args.extend(['--speculative-graph-budget', '2', '--autotune-effort', 'off'])
-        if self.experiment == 'verify':
+        if self.extra_widths:
             args.extend(['--speculative-graph-budget', str(8 + len(depth.WIDTHS) - 2)])
         if not self.drafts:
             return [*args, '--no-mtp']
@@ -46,6 +52,10 @@ class Profile:
         return args
 
     def exporter(self):
+        if self.experiment in verification.PROFILES:
+            return verification
+        if self.experiment in branches.PROFILES:
+            return branches
         if self.experiment in gb10.OVERLAYS:
             return gb10
         if self.experiment in depth.INPUTS:
@@ -87,5 +97,7 @@ PROFILES = {
     'fp8': Profile(experiment='fp8'),
     **{name: Profile(experiment=name) for name in TUNED},
     **{name: Profile(experiment=name) for name in gb10.OVERLAYS},
+    **{name: Profile(experiment=name) for name in branches.PROFILES},
+    **{name: Profile(experiment=name) for name in verification.PROFILES},
     **{name: Profile(chunk=256, experiment=name) for name in VARIANTS},
 }

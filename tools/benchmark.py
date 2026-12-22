@@ -113,7 +113,8 @@ def sizes(value):
 def options(argv=None):
     parser = argparse.ArgumentParser(prog='scripts/benchmark.sh', allow_abbrev=False,
                                      description='Measure a running model on IPv4 loopback.')
-    parser.add_argument('--mode', choices=('decode', 'prefill', 'cache', 'reasoning'), default='decode')
+    parser.add_argument('--mode', choices=('decode', 'prefill', 'cache', 'reasoning', 'schema', 'schema-suite'),
+                        default='decode')
     parser.add_argument('--backend', choices=('hyperflare', 'sglang'), default='hyperflare')
     parser.add_argument('--port', type=positive)
     parser.add_argument('--clients', type=positive, default=1)
@@ -134,6 +135,8 @@ def options(argv=None):
     parser.add_argument('--cache-id', help='a fresh opaque identifier reused only between prime and restore')
     parser.add_argument('--receipt', type=Path, required=True)
     args = parser.parse_args(argv)
+    if args.mode in ('schema', 'schema-suite') and (args.backend != 'hyperflare' or args.clients != 1):
+        parser.error('paired schema measurements require one Hyperflare client')
     if args.scheduler_detail and (args.mode != 'decode' or args.backend != 'hyperflare'):
         parser.error('--scheduler-detail requires Hyperflare decode')
     limit = 4 if args.backend == 'hyperflare' else 8
@@ -164,7 +167,7 @@ def options(argv=None):
             args.sizes = (8192,)
     elif args.mode == 'prefill' and args.sizes is None:
         args.sizes = PREFILL_SIZES
-    elif args.mode in ('decode', 'reasoning') and args.sizes is not None:
+    elif args.mode in ('decode', 'reasoning', 'schema', 'schema-suite') and args.sizes is not None:
         parser.error('--sizes applies only to prefill and cache')
     return args
 
@@ -645,6 +648,35 @@ def cache(client, args, pool, work):
     }
 
 
+def schema_request(client, args, seed, salt):
+    from qualify import answer_object, object_checks, station_case
+
+    case = station_case(args.backend)
+    reply = client.chat(user(case.prompt), effort=args.effort or 'low', max_tokens=args.tokens or 512,
+                        seed=seed, cache_salt=salt, **case.options, **chat_options(args))
+    obj = answer_object(reply['content'])
+    fields = object_checks(obj, case.answer)
+    valid = (reply['finish'] == 'stop' and not reply['tool_calls'] and fields['fields']
+             and all(type(obj[key]) is type(value) for key, value in case.answer.items()))
+    return measurement(reply), {'schema_valid': valid, 'exact': valid and all(fields.values()), **fields}
+
+
+def paired_schema(client, args, shared):
+    rows, grades = [], []
+    phases = ('fresh', 'reuse')
+    for rep in range(args.reps):
+        seed = args.seed + rep
+        for phase in (phases if rep % 2 == 0 else phases[::-1]):
+            labels = {'rep': rep + 1, 'seed': seed, 'phase': phase}
+            row, grade = schema_request(client, args, seed, shared if phase == 'reuse' else uuid4().hex)
+            cached = row.get('cached')
+            grade['cache_observed'] = cached == 0 if phase == 'fresh' else cached is not None and cached > 0
+            rows.append(labels | row)
+            grades.append(labels | grade)
+    summaries = {phase: request_summary([row for row in rows if row['phase'] == phase]) for phase in phases}
+    return {'requests': rows, 'phases': summaries}, {'cases': grades}
+
+
 def reasoning(client, args, pool):
     rows, grades, budgets, scores = [], [], {}, {}
     observe = {'return_token_ids': True} if args.backend == 'hyperflare' else {}
@@ -686,11 +718,23 @@ def run(args):
         if args.mode == 'decode':
             initial = scrape(client) if args.scheduler_detail else None
             warmup = decode_warmup(client, args, pool)
+        elif args.mode == 'schema':
+            # Prime just the shared namespace with a disjoint seed, outside all timed counters.
+            shared = uuid4().hex
+            warmup, prime_grade = schema_request(client, args, args.seed + args.reps, shared)
+        elif args.mode == 'schema-suite':
+            import schema_suite
+            primes = schema_suite.prime(client, args)
         with sample_hardware(args.gpu_interval) as hardware:
             before = scrape(client)
             if args.mode == 'decode':
                 performance, grading = decode(client, args, pool)
                 performance['excluded_warmup'] = {'requests': warmup, 'prometheus_delta': counter_delta(initial, before)}
+            elif args.mode == 'schema':
+                performance, grading = paired_schema(client, args, shared)
+                performance['excluded_prime'] = {'request': warmup, 'grading': prime_grade}
+            elif args.mode == 'schema-suite':
+                performance, grading = schema_suite.run(client, args, primes)
             elif args.mode == 'prefill':
                 performance, grading = prefill(client, args, pool, work)
             elif args.mode == 'cache':
@@ -713,6 +757,9 @@ def run(args):
                                                   for case in performance['disk_restores'])
     elif args.mode in ('prefill', 'decode'):
         checks.update(grading)
+    elif args.mode in ('schema', 'schema-suite'):
+        checks.update({key: all(case[key] for case in grading['cases'])
+                       for key in ('cache_observed', 'schema_valid', 'exact')})
     # Reasoning scores are comparative data, not an unconditional perfect-score gate.
     fields = [field for _, field in GPU_FIELDS] + ['mem_available_kib']
     hardware_summary = {}

@@ -11,6 +11,7 @@ import sys
 import tempfile
 
 import bootstrap
+import branches
 from checkpoint import ASSISTANT, TARGET
 from prepare import configure
 from profiles import MAX_ACTIVE, PROFILES
@@ -19,7 +20,7 @@ import sampling_policy
 import service
 
 
-MODES = ('decode', 'prefill', 'cache', 'reasoning', 'quality')
+MODES = ('decode', 'prefill', 'cache', 'reasoning', 'schema', 'schema-suite', 'quality')
 
 
 def parse_args():
@@ -47,6 +48,8 @@ def parse_args():
     if args.runtime != bootstrap.VERSION and (not os.getenv('FLARE_BIN') or os.getenv('PREPARE') != '0'):
         parser.error('runtime comparison requires an explicit FLARE_BIN and PREPARE=0')
     args.profiles = args.profiles.split(',')
+    if args.runtime != bootstrap.VERSION and any(name in (*branches.ASYNC, 'tree-context') for name in args.profiles):
+        parser.error('async tree masks require the pinned Helios runtime')
     args.sampling = sampling_policy.parameters(parser, args)
     if (args.sampling.get('top_k', 64) != 64 or args.sampling.get('top_p', .95) != .95) and set(args.profiles) != {'sampling'}:
         parser.error('non-default --top-k or --top-p requires --profiles sampling')

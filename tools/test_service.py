@@ -178,6 +178,14 @@ class ServiceTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('explicit FLARE_BIN and PREPARE=0', result.stderr)
 
+    def test_async_masks_reject_other_runtime_even_in_mixed_matrix(self):
+        for profile in ('tree-async', 'tree-verify', 'tree-context'):
+            result = self.launch('scripts/benchmark-matrix', '--runtime', '0.7.8', '--dry-run',
+                                 '--profiles', f'control,{profile}', FLARE_CORE='')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('async tree masks require the pinned Helios runtime', result.stderr)
+            self.assertFalse((self.state / 'service.json').exists())
+
     def test_wrong_verification_rows_cannot_displace_live_server(self):
         from prepare import marker
         from profiles import PROFILES

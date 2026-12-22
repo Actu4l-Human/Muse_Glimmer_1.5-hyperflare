@@ -14,7 +14,7 @@ import bootstrap
 from checkpoint import MODEL_ID, TARGET, verified_view
 from precision_study_math import (
     Activation, activation_differences, bf16_rne, dequantize, fp64_dots, independent_linear,
-    native_activation, quantize,
+    native_activation, quantize, staged_alpha, staged_mlp,
 )
 from receipts import write_receipt
 
@@ -233,6 +233,7 @@ def _same_input(snapshot, records, device):
                     for key, row in (
                         ('fp64_ideal_pack_native_alpha', ideal_dot * native_alpha),
                         ('fp64_staged_pack_native_alpha', staged_dot * native_alpha),
+                        ('staged_pack_fp32_epilogue', staged_dot.float() * staged_alpha(weight_gain, input_scale)),
                         ('fp64_pinned_pack_native_alpha', pinned_dot * native_alpha),
                     ):
                         chunks.setdefault(key, []).append(row)
@@ -266,8 +267,9 @@ class _ReplayProjection:
 
 class _TacticReplay:
     """Associate independently read layer weights with the corresponding launch geometry."""
-    def __init__(self, records, read):
+    def __init__(self, records, read, *, staged=False):
         self.read = read
+        self.staged = staged
         self.layers = {f'model.language_model.layers.{record.layer}.{name}': record.geometry
                        for record in records if record.layer is not None and record.geometry is not None
                        for name in record.names}
@@ -286,15 +288,15 @@ class _TacticReplay:
     def linear(self, values, part, *, quant_scale_math='micro'):
         from w4a16_reference import MODEL, projection
 
+        if quant_scale_math != 'micro' or values.numel() != values.shape[-1]:
+            raise ValueError('tactic replay requires the one-row micro reference plan')
         if isinstance(part, _ReplayProjection):
             checkpoint, geometry = part.checkpoint, part.geometry
         elif part.input_scale is not None:
-            return independent_linear(values, part, quant_scale_math=quant_scale_math)
+            return staged_mlp(values, part) if self.staged else independent_linear(values, part)
         else:
             # numerical.reference constructs the streamed head blocks directly.
             checkpoint, geometry = part, self.head
-        if quant_scale_math != 'micro' or values.numel() != values.shape[-1]:
-            raise ValueError('tactic replay requires the one-row micro reference plan')
         output = projection(values, checkpoint.packed, checkpoint.scales, checkpoint.weight_scale_2.reshape(()),
                             geometry, compare=False)[MODEL].view(*values.shape[:-1], -1)
         if isinstance(part, _ReplayProjection):
@@ -306,6 +308,25 @@ class _TacticReplay:
     def check_coverage(self):
         if self.used != self.layers.keys() or not 0 <= self.head.n - self.head_columns < 64:
             raise RuntimeError('incomplete independent W4A16 first-position replay')
+
+
+@contextmanager
+def _padded_centered_norms():
+    """Change only the reduction shape of centered norms, never the causal sequence."""
+    from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerTextCenteredRMSNorm
+
+    forward = MuseGlimmerTextCenteredRMSNorm.forward
+    scratch = None
+
+    def padded(module, values):
+        nonlocal scratch
+        if scratch is None:
+            scratch = values.new_zeros((_NATIVE_ROWS, values.shape[-1]))
+        scratch[0].copy_(values.view(-1))
+        return forward(module, scratch)[:1].view_as(values)
+
+    with patch.object(MuseGlimmerTextCenteredRMSNorm, 'forward', padded):
+        yield
 
 
 def _summarize_metrics(rows, names, identity):
@@ -348,6 +369,7 @@ def _paired_projection_metrics(rows):
             kind: _score(rows[f'fp64_{kind}_pack_native_alpha'], native_fixed)
             for kind in ('ideal', 'staged', 'pinned')}
         metrics['fp64_same_ideal_pack_alpha_error'] = _score(ideal_fixed, ideal)
+        metrics['native_bf16_vs_staged_pack_fp32_epilogue'] = _score(native, rows['staged_pack_fp32_epilogue'].bfloat16())
     else:
         from w4a16_reference import HYPOTHESES
 
@@ -378,7 +400,7 @@ def _w4a16_summary(rows, paths, hypotheses):
                 changes_vs_old_fp64_dot_fp32_epilogue=changes)
 
 
-def _compare_logits(native, pinned, pinned_one, improved, tactic):
+def _compare_logits(native, pinned, pinned_one, improved, tactic, staged, padded):
     from numerical import compare_logits, MIN_COSINE
 
     return {'input_position_1_based': 1, 'strict_cosine_threshold': MIN_COSINE,
@@ -392,6 +414,10 @@ def _compare_logits(native, pinned, pinned_one, improved, tactic):
                 compare_logits('tactic_one_row/independent_one_row', 1, tactic, improved),
                 compare_logits('tactic_one_row/pinned_one_row_micro', 1, tactic, pinned_one),
                 compare_logits('tactic_one_row/pinned_five_row_micro', 1, tactic, pinned),
+                compare_logits('staged_one_row/native_prefill', 1, staged, native),
+                compare_logits('staged_one_row/tactic_one_row', 1, staged, tactic),
+                compare_logits('staged_padded_norms/native_prefill', 1, padded, native),
+                compare_logits('staged_padded_norms/staged_one_row', 1, padded, staged),
             ]}
 
 
@@ -414,7 +440,8 @@ def collect(snapshot, config):
         start = perf_counter()
         packing, projections = _same_input(snapshot, records, device)
         timing['same_input_checkpoint_reads_and_comparison_wall_seconds'] = perf_counter() - start
-        replay = _TacticReplay(records, qwen38_quant.read_nvfp4_projection)
+        replays = {name: _TacticReplay(records, qwen38_quant.read_nvfp4_projection, staged=name != 'tactic')
+                   for name in ('tactic', 'staged', 'staged_padded_norms')}
         del records
         print('Running unchanged five-row Transformers reference', flush=True)
         start = perf_counter()
@@ -433,13 +460,18 @@ def collect(snapshot, config):
         with patch.object(qwen38_quant, 'nvfp4_linear_reference', independent_linear):
             improved = reference(snapshot, tokens[:1], (1,), device)[1]
         timing['independent_reference_wall_seconds'] = perf_counter() - start
-        print('Running independent one-row tactic W4A16 projection reference', flush=True)
-        start = perf_counter()
-        with (patch.object(qwen38_quant, 'read_nvfp4_projection', replay.read_projection),
-              patch.object(qwen38_quant, 'nvfp4_linear_reference', replay.linear)):
-            tactic = reference(snapshot, tokens[:1], (1,), device)[1]
-        replay.check_coverage()
-        timing['tactic_reference_wall_seconds'] = perf_counter() - start
+        logits = {}
+        for name, replay in replays.items():
+            print(f'Running independent one-row W4A16 reference: {name}', flush=True)
+            start = perf_counter()
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(qwen38_quant, 'read_nvfp4_projection', replay.read_projection))
+                stack.enter_context(patch.object(qwen38_quant, 'nvfp4_linear_reference', replay.linear))
+                if name == 'staged_padded_norms':
+                    stack.enter_context(_padded_centered_norms())
+                logits[name] = reference(snapshot, tokens[:1], (1,), device)[1]
+            replay.check_coverage()
+            timing[f'{name}_reference_wall_seconds'] = perf_counter() - start
     packing_summary = _summarize_metrics(packing, {kind: (kind, 'native_vs_reference_qdq')
                                                   for kind in ('pinned_micro', 'ideal', 'staged_fp32')},
                                          ('layer_index_0_based', 'group'))
@@ -456,6 +488,7 @@ def collect(snapshot, config):
     scaled_paths = {f'fp64_same_native_alpha_pack_error_{kind}': ('fp64_same_native_alpha_pack_error', kind)
                     for kind in ('ideal', 'staged', 'pinned')}
     scaled_paths['fp64_same_ideal_pack_alpha_error'] = ('fp64_same_ideal_pack_alpha_error',)
+    scaled_paths['native_bf16_vs_staged_pack_fp32_epilogue'] = ('native_bf16_vs_staged_pack_fp32_epilogue',)
     tactic_paths = {key: (key,) for name in HYPOTHESES
                     for key in (f'native_bf16_vs_{name}', f'fp64_dot_fp32_epilogue_vs_{name}')}
     w4a16_rows = [row for row in projections if row['arithmetic'] == 'w4a16']
@@ -477,7 +510,10 @@ def collect(snapshot, config):
             'native_prefill_rows': _NATIVE_ROWS, 'native_warmups': 1,
             'timing_scope': 'Host wall time, including synchronization; observer includes request reset and logits transfer; '
                             'reference timings include weight IO. These are not throughput or token latency comparisons.',
-            'timing': timing, 'logits': _compare_logits(native, pinned, pinned_one, improved, tactic),
+            'timing': timing,
+            'logits': _compare_logits(native, pinned, pinned_one, improved, logits['tactic'], logits['staged'],
+                                      logits['staged_padded_norms']),
+            'staged_padded_norms_vs_native': _score(logits['staged_padded_norms'], native),
             'warmed_native_logits_vs_instrumented': repeatability,
             'same_input': {'packing': packing, 'projections': projections,
                            'packing_summary': packing_summary, 'projection_summary': projection_summary,
@@ -517,9 +553,10 @@ def collect(snapshot, config):
                         'different_values': 951, 'different_sites': 201, 'sites': 261,
                     },
                 },
-                'logits': 'Both independent replays share Transformers non-projection operations and one causal row. '
-                          'They differ only in W4A16 arithmetic; W4A4 retains the ideal independent reference. '
-                          'No captured activation or projection result enters either replay. The strict observation '
+                'logits': 'Independent replays use Transformers and one causal row. Tactic changes only W4A16. '
+                          'Staged adds software W4A4 packing, calibration and FP32 epilogue. The last replay also '
+                          'pads only centered norm inputs to 128 rows and selects row zero. '
+                          'No captured activation or projection result enters any replay. The strict observation '
                           'uses the unchanged five-row decoder and head reference; a pinned one-row control '
                           'separates the effect of reference row geometry.',
             }}
@@ -528,6 +565,7 @@ def collect(snapshot, config):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--receipt', type=Path, required=True, help='new path for private aggregate JSON')
+    parser.add_argument('--positions', action='store_true', help='compare multiple probes at every prefill position')
     args = parser.parse_args(argv)
     if (Path(sys.prefix).resolve() != (bootstrap.TOOLS / 'exporter/venv').resolve()
             or os.getenv('HF_HUB_OFFLINE') != '1' or os.getenv('TRANSFORMERS_OFFLINE') != '1'):
@@ -548,15 +586,23 @@ def main(argv=None):
                           bootstrap.TOOLS / 'exporter/venv/bin/ignition')
             verification_seconds = perf_counter() - start
             with gpu_config(state, 'control') as config:
-                report = collect(snapshot, config)
+                if args.positions:
+                    import position_study
+                    report = position_study.collect(snapshot, config)
+                else:
+                    report = collect(snapshot, config)
             write_receipt(args.receipt, {
-                'suite': 'glimmer-nvfp4-precision-v2', 'checkpoint': TARGET.repo, 'checkpoint_revision': TARGET.revision,
+                'suite': 'glimmer-nvfp4-positions-v1' if args.positions else 'glimmer-nvfp4-precision-v2',
+                'checkpoint': TARGET.repo, 'checkpoint_revision': TARGET.revision,
                 'checkpoint_verified': True, 'checkpoint_verification_wall_seconds': verification_seconds,
                 'hyperflare_version': bootstrap.VERSION, 'recipes_revision': bootstrap.RECIPES,
                 'qualification': 'diagnostic_only_does_not_modify_or_replace_the_strict_gate', **report,
             })
     except (LaunchError, OSError, ValueError, RuntimeError) as error:
         parser.exit(1, f'precision study: {error}\n')
+    if args.positions:
+        print(f"Recorded {len(report['probes'])} multi-position probes; diagnostic only")
+        return 0
     print(f"Recorded {len(report['same_input']['packing'])} W4A4 packs and "
           f"{len(report['same_input']['projections'])} projections; "
           f"strict first-position check passed: {report['logits']['unchanged_strict_position_check']['passed']}")

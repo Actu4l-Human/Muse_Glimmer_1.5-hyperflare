@@ -84,10 +84,12 @@ def _native_taps(decoder, tape):
             for name, row in zip(names, parts(values), strict=True):
                 record(name, row)
 
+        # _wrap replaces the callable, not the prepared kernel's bound KV tensors.
+        bound = attn.attention.arguments
+
         def attention_inputs(query, *, page_table, k_cache, v_cache, **_):
             record('attention_query', query)
             pages = page_table[0, columns].long()
-            bound = attn.attention.arguments
             key = bound['k_cache'] if k_cache is None else k_cache
             value = bound['v_cache'] if v_cache is None else v_cache
             record('attention_key', key[pages, offsets])

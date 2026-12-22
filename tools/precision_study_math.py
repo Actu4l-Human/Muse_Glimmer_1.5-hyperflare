@@ -143,6 +143,22 @@ def bf16_rne(values):
     return rounded.bfloat16()
 
 
+def staged_alpha(weight_gain, input_scale):
+    """FP32 gain / rounded reciprocal calibration, as in the dense NVFP4 pack."""
+    reciprocal = input_scale.reshape(()).double().reciprocal().float()
+    return (weight_gain.reshape(()).double() / reciprocal.double()).float()
+
+
+def staged_mlp(values, projection):
+    """Replay W4A4 with checkpoint-only packing and a staged FP32 epilogue."""
+    import torch
+
+    rows = dequantize(quantize(values, projection.input_scale, staged=True))
+    dots = fp64_dots(rows.reshape(-1, rows.shape[-1]), projection.packed, projection.scales.view(torch.uint8))
+    alpha = staged_alpha(projection.weight_scale_2, projection.input_scale)
+    return (dots.float() * alpha).bfloat16().view(*values.shape[:-1], -1)
+
+
 def independent_linear(values, projection, *, quant_scale_math='micro'):
     """Projection override for the existing layer-streamed one-row reference."""
     import torch
