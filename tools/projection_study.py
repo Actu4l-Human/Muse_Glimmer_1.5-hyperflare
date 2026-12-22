@@ -1,4 +1,4 @@
-"""Compare the signed control's M16 tactics with specialized layer-zero projections."""
+"""Compare signed-control and specialized M16 projections, with streaming layer rotation for stream."""
 import argparse
 import os
 from pathlib import Path
@@ -109,7 +109,7 @@ def study(snapshot):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--receipt', required=True, type=Path)
-    parser.add_argument('--profile', choices=('projection', 'w4a16'), default='projection')
+    parser.add_argument('--profile', choices=('projection', 'w4a16', 'stream'), default='projection')
     args = parser.parse_args()
     if os.environ.get('HF_HUB_OFFLINE') != '1':
         parser.error('use scripts/projections.sh for managed offline execution')
@@ -120,9 +120,9 @@ def main():
         snapshot = state / MODEL_ID
         verified_view(TARGET, Path(os.environ['HF_CACHE']) / 'hub', snapshot, bootstrap.TOOLS / 'exporter/venv/bin/ignition')
         with gpu_config(state, args.profile):
-            if args.profile == 'w4a16':
+            if args.profile in ('w4a16', 'stream'):
                 import gb10_w4a16_study
-                results = gb10_w4a16_study.study(snapshot)
+                results = gb10_w4a16_study.study(snapshot, profile=args.profile)
                 passed = all(row['passed'] for group in results.values() for row in group.values())
             else:
                 results = study(snapshot)
