@@ -2,6 +2,8 @@
 
 Measured on a single NVIDIA GB10 (SM121, Linux arm64) with [Bzzimmy's 30B NVFP4 Uncensored revision `68330ef0`](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored/tree/68330ef0ef16e86511b56b780a9f02885960f5d3), [Meta's NVFP4 assistant `29586efd`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant/tree/29586efd3008f8df8f0c6fd573ec283e3cd85e43), [Hyperflare 0.7.7](https://github.com/NVIDIA/hyperflare-inference/tree/v0.7.7) and [Glimmer recipe `971c64bc`](https://github.com/raphaelamorim/hyperflare-recipes/tree/971c64bc9a9156ecff6aa380c1b6b9014285cf42). These are local measurements, not results for the stock model or estimates from other machines. See [README](README.md) for launch, privacy and rollback instructions.
 
+**Historical results.** These measurements and recommendations predate the migration to Hyperflare 0.7.11 and recipes `92d9f7f3`. Commands below use the new paths and environment settings for reruns. They do not reproduce the old software stack. This checkout supports only 0.7.11. [Export fresh cores and repeat qualification on Spark](README.md#upgrading-an-existing-installation) before relying on any profile.
+
 ## What to use
 
 Keep the existing uncensored weights, BF16 KV, 2,048-token prefill and `control` as the single-user default. [Try `verify`](README.md#verification-width-and-assistant-projection) for a small, repeatable speed gain on short requests and code. For longer prose, [try `tree-verify`](#adaptive-tree-and-streaming-results): it led the 320-token mixed test and restored speculative decoding for constrained JSON. This is not true of the older synchronous `tree` export. **`fixed64` is the best tested Hyperflare compromise for four simultaneous users.** It more than doubled aggregate throughput on two matched workloads while retaining single-stream performance and passing the served checks. `adaptive` trades some of that gain for no re-export. For eight clients, the separate SGLang backend offered higher aggregate capacity but took longer on cold prompts.
@@ -35,14 +37,14 @@ The [extended corpus](README.md#fixed-trajectory-and-context-experiments) kept t
 
 ### M16 activation-scale cache
 
-`scale-layout` keeps the active activation-scale rows in shared memory for reuse across output tiles. `scripts/projections.sh --profile scale-layout --receipt work/layout.json` verified distinct dispatch and **30/30 bitwise BF16 matches**: five activation patterns on three real layers per shape. Each rotation exceeded three L2 capacities. Four warmups, then 21 shuffled CUDA-event samples per case. Times are median µs per projection (range). The stage counts come from the pinned shared-memory budget, not hardware counters. The down timing includes the cost of losing one pipeline stage.
+`scale-layout` keeps the active activation-scale rows in shared memory for reuse across output tiles. `model/scripts/projections.sh --profile scale-layout --receipt work/layout.json` verified distinct dispatch and **30/30 bitwise BF16 matches**: five activation patterns on three real layers per shape. Each rotation exceeded three L2 capacities. Four warmups, then 21 shuffled CUDA-event samples per case. Times are median µs per projection (range). The stage counts come from the pinned shared-memory budget, not hardware counters. The down timing includes the cost of losing one pipeline stage.
 
 | Shape | Cache bytes per block | AB stages | `verify` | `scale-layout` |
 |---|---:|---:|---:|---:|
 | Gate/up, K6656 N39936 | 6,656 | 4 → 4 | 665.60 (660.11–723.94) | 667.65 (661.91–719.55) |
 | Fused down, K19968 N6656 | 19,968 | 4 → 3 | 338.21 (336.50–401.10) | 341.67 (339.23–359.51) |
 
-The separate signed export started from 198 tuning decisions and captured 30 graphs. Run `PREPARE=0 PARALLEL=1 scripts/benchmark-matrix.sh --profiles verify,scale-layout,verify --clients 1 --scheduler-detail --no-scheduler-cost-cache --reps 1 --modes decode --tokens 128 --seed 9187` for each combination of 128/320 tokens and seeds 9187/16600. Same [single-user workload and timing definitions](#signed-single-user-comparison), no prefix cache. All 48 measured requests reached the limit with zero cache reuse and no sampling clamps; 42 reached visible content. Both in-process `timing_refresh` events at 128/9187 were retained. Measured GPU round counts matched across all three launches for each prompt; this does not certify identical outputs.
+The separate signed export started from 198 tuning decisions and captured 30 graphs. Run `PREPARE=0 PARALLEL=1 SCHEDULER_COST_CACHE=0 model/scripts/benchmark-matrix.sh --profiles verify,scale-layout,verify --clients 1 --scheduler-detail --reps 1 --modes decode --tokens 128 --seed 9187` for each combination of 128/320 tokens and seeds 9187/16600. Same [single-user workload and timing definitions](#signed-single-user-comparison), no prefix cache. All 48 measured requests reached the limit with zero cache reuse and no sampling clamps; 42 reached visible content. Both in-process `timing_refresh` events at 128/9187 were retained. Measured GPU round counts matched across all three launches for each prompt; this does not certify identical outputs.
 
 | Budget | Profile | Wall tok/s (launch range) | Server decode tok/s | GPU ms/round | Tokens/round |
 |---:|---|---:|---:|---:|---:|
@@ -84,7 +86,7 @@ Two fresh [SGLang `c8` launches](README.md#optional-sglang-comparison), one acti
 | Marlin | 7.803, 7.663 | 31.754, 31.717 | 31.16 | 336 / 1,225 | 6/6 |
 | FlashInfer CUTLASS | 7.640, 5.956 | 25.284, 25.290 | 36.14 | 355 / 1,078 | 5/6 |
 
-CUTLASS reduced median first-token latency by **12.1% at 8K** and **20.3% at 32K**. The subsequent short decode test was 16.0% faster end to end but used 154 verification rounds instead of 175. The switch affects eligible target and draft arithmetic: Marlin uses 16-bit activations while the CUTLASS W4A4 path quantizes them. It is not a like-for-like kernel timing. `scripts/qualify.sh --backend sglang --quick --sizes 1024 --tokens 512 --reps 1 --seed 9187` returned 1 on CUTLASS: the plain JSON had the right fields, count and boolean, but the wrong station. No errors, blanks or truncations. One seed and six cases cannot establish an accuracy difference. **Keep `auto`**; retest CUTLASS on representative long prompts before adopting it.
+CUTLASS reduced median first-token latency by **12.1% at 8K** and **20.3% at 32K**. The subsequent short decode test was 16.0% faster end to end but used 154 verification rounds instead of 175. The switch affects eligible target and draft arithmetic: Marlin uses 16-bit activations while the CUTLASS W4A4 path quantizes them. It is not a like-for-like kernel timing. `model/scripts/qualify.sh --backend sglang --quick --sizes 1024 --tokens 512 --reps 1 --seed 9187` returned 1 on CUTLASS: the plain JSON had the right fields, count and boolean, but the wrong station. No errors, blanks or truncations. One seed and six cases cannot establish an accuracy difference. **Keep `auto`**; retest CUTLASS on representative long prompts before adopting it.
 
 ## Fixed-trajectory and context results
 
@@ -170,7 +172,7 @@ Across all 84 pairs, median reused-minus-fresh wall time was **−215 ms**, with
 
 ### Repeating the signed runs
 
-Use a free loopback port with the managed service stopped. Prepare missing profiles first with `scripts/prepare.sh --profile NAME`. Run the [offline verification studies](README.md#fixed-trajectory-and-context-experiments) and `scripts/profile.sh NAME NEW_DIRECTORY` separately from these uninstrumented comparisons. The last command returns nonzero for any wrong field even if all JSON is valid.
+Use a free loopback port with the managed service stopped. Prepare missing profiles first with `FLARE_PROFILE=NAME scripts/prepare.sh`. Run the [offline verification studies](README.md#fixed-trajectory-and-context-experiments) and `model/scripts/profile.sh NAME NEW_DIRECTORY` separately from these uninstrumented comparisons. The last command returns nonzero for any wrong field even if all JSON is valid.
 
 ```sh
 export HOST=127.0.0.1 PORT=18991 PARALLEL=1 HF_HUB_OFFLINE=1 PREPARE=0
@@ -178,7 +180,7 @@ export PREFIX_CACHE_MEMORY_GIB=0 PREFIX_CACHE_DISK_GIB=0
 forward=control,matched,matched-stream,verify,mlp-pipeline,tree-verify,tree-context,control
 reverse=control,tree-context,tree-verify,mlp-pipeline,verify,matched-stream,matched,control
 profiles=control,verify,mlp-pipeline,matched,matched-stream,tree-verify,tree-context
-matrix() { scripts/benchmark-matrix.sh --clients 1 --no-scheduler-cost-cache "$@"; }
+matrix() { SCHEDULER_COST_CACHE=0 model/scripts/benchmark-matrix.sh --clients 1 "$@"; }
 mixed() { matrix --profiles "$1" --modes decode --tokens "$2" --seed "$3" --scheduler-detail --reps 1; }
 mixed "$forward" 128 9187
 mixed "$reverse" 320 16600
@@ -257,7 +259,7 @@ Prepare the named profiles first. Stop serving and use a dedicated loopback port
 
 ```sh
 export PARALLEL=1 PREPARE=0 HF_HUB_OFFLINE=1 PREFIX_CACHE_MEMORY_GIB=0 PREFIX_CACHE_DISK_GIB=0
-trial() { scripts/benchmark-matrix.sh --clients 1 --no-scheduler-cost-cache "$@"; }
+trial() { SCHEDULER_COST_CACHE=0 model/scripts/benchmark-matrix.sh --clients 1 "$@"; }
 mixed() { trial --modes decode --reps 2 --scheduler-detail --tokens "$1" --seed "$2" --profiles "$3"; }
 mixed 128 9187 control,tree,tree-adaptive,tree-async,tree-verify,verify,w4a16,stream,control
 mixed 320 16600 control,stream,w4a16,verify,tree-verify,tree-async,tree-adaptive,tree,control
@@ -269,7 +271,7 @@ trial --modes schema --reps 5 --answer-tokens 1024 --seed 9187 \
   --profiles control,tree,tree-adaptive,tree-async,tree-verify,verify,stream
 ```
 
-For separate diagnostic runs, use `scripts/study.sh --profile NAME --tokens 128 --receipt work/NAME-paths.json` for each new tree, `scripts/projections.sh --profile stream --receipt work/stream.json` for rotation, and `scripts/profile.sh NAME work/NAME-nsys` for `tree-verify`, `stream`, `w4a16` and `control`. Choose unused output paths.
+For separate diagnostic runs, use `model/scripts/study.sh --profile NAME --tokens 128 --receipt work/NAME-paths.json` for each new tree, `model/scripts/projections.sh --profile stream --receipt work/stream.json` for rotation, and `model/scripts/profile.sh NAME work/NAME-nsys` for `tree-verify`, `stream`, `w4a16` and `control`. Choose unused output paths.
 
 ## GB10 tree, projection, fusion and sampling trials
 
@@ -277,9 +279,9 @@ All four opt-in profiles used separate signed 28-graph exports of the same check
 
 ### Kernel and path checks
 
-- **Coupled tree:** `scripts/study.sh --profile tree --tokens 128 --receipt work/tree-paths.json` ran four eager prompts. Of 457 alternate leaves across 131 rounds, 32 were selected. Mean output was 3.985 tokens/round. The first selected branch of each prompt was replayed as a linear path through the same decoder. Across 19 committed input positions, logits, hidden and assistant context values matched exactly; all 52 layers had zero committed KV mismatches and zero changes in uncommitted rows. Separate CUDA tests compared both attention modes against a parent-walking PyTorch reference, including ring wrap, ragged batches, page boundaries, sibling isolation and graph replay. This does not prove full-distribution equivalence or parity with Transformers.
-- **W4A16:** `scripts/projections.sh --profile w4a16 --receipt work/w4a16.json` compared layer-zero checkpoint weights against the signed control tactics: 16 rows, 64 output columns per CTA, four warps, split-K 1 and 4. All BF16 bits matched over zero, small, unit, large and row-impulse inputs, with additional checks for reciprocal scaling and stock dispatch on strided and 15-row inputs. Four warmups, then 21 shuffled CUDA graph timings per case. Median QKV/gate latency improved **152.10 → 135.39 µs warm** but regressed **197.54 → 219.46 µs** after a 128 MiB flush. The output projection took 30.72 → 30.72 µs warm and 138.27 → 137.12 µs flushed. These are isolated kernel medians, not per-token savings.
-- **Signed dispatch:** separate `scripts/profile.sh PROFILE NEW_DIRECTORY` Nsight traces confirmed the common tree graph ran planning and routing plus 52 split-attention and 52 merge kernels. The W4A16 graph ran 52 specialized QKV/gate and 52 output kernels after the draft walk, **plus five** matching assistant kernels before it. The fused graph ran 39 sliding-window and 13 global KV fusions, cutting the common graph from 1,818 kernels to 1,406. Fused staging, real paged attention, accepted-prefix writes and changed-metadata replay passed the focused CUDA comparisons. Eager checks do not establish bitwise equivalence of the compiled service. No profiled run was used for throughput.
+- **Coupled tree:** `model/scripts/study.sh --profile tree --tokens 128 --receipt work/tree-paths.json` ran four eager prompts. Of 457 alternate leaves across 131 rounds, 32 were selected. Mean output was 3.985 tokens/round. The first selected branch of each prompt was replayed as a linear path through the same decoder. Across 19 committed input positions, logits, hidden and assistant context values matched exactly; all 52 layers had zero committed KV mismatches and zero changes in uncommitted rows. Separate CUDA tests compared both attention modes against a parent-walking PyTorch reference, including ring wrap, ragged batches, page boundaries, sibling isolation and graph replay. This does not prove full-distribution equivalence or parity with Transformers.
+- **W4A16:** `model/scripts/projections.sh --profile w4a16 --receipt work/w4a16.json` compared layer-zero checkpoint weights against the signed control tactics: 16 rows, 64 output columns per CTA, four warps, split-K 1 and 4. All BF16 bits matched over zero, small, unit, large and row-impulse inputs, with additional checks for reciprocal scaling and stock dispatch on strided and 15-row inputs. Four warmups, then 21 shuffled CUDA graph timings per case. Median QKV/gate latency improved **152.10 → 135.39 µs warm** but regressed **197.54 → 219.46 µs** after a 128 MiB flush. The output projection took 30.72 → 30.72 µs warm and 138.27 → 137.12 µs flushed. These are isolated kernel medians, not per-token savings.
+- **Signed dispatch:** separate `model/scripts/profile.sh PROFILE NEW_DIRECTORY` Nsight traces confirmed the common tree graph ran planning and routing plus 52 split-attention and 52 merge kernels. The W4A16 graph ran 52 specialized QKV/gate and 52 output kernels after the draft walk, **plus five** matching assistant kernels before it. The fused graph ran 39 sliding-window and 13 global KV fusions, cutting the common graph from 1,818 kernels to 1,406. Fused staging, real paged attention, accepted-prefix writes and changed-metadata replay passed the focused CUDA comparisons. Eager checks do not establish bitwise equivalence of the compiled service. No profiled run was used for throughput.
 
 ### Signed single-user results
 
@@ -289,7 +291,7 @@ Four serial requests per repetition (two code, two prose), `low` effort, tempera
 # Stop serving first. Prepare each signed profile once; see README.
 export PARALLEL=1 PREPARE=0 HF_HUB_OFFLINE=1 PREFIX_CACHE_MEMORY_GIB=0 PREFIX_CACHE_DISK_GIB=0
 measure() {
-  scripts/benchmark-matrix.sh --clients 1 --modes decode --scheduler-detail --no-scheduler-cost-cache \
+  SCHEDULER_COST_CACHE=0 model/scripts/benchmark-matrix.sh --clients 1 --modes decode --scheduler-detail \
     --tokens "$1" --reps "$2" --seed "$3" --profiles "$4" "${@:5}"
 }
 measure 128 2 9187 control,tree,w4a16,attn-kv,verify,control
@@ -325,7 +327,7 @@ Pooling both seed groups (20 requests per length for `tree`, 40 for the bracketi
 
 In the two full matrices `verify` beat the mean time of the surrounding controls on 19/20 matched requests (+0.97% and +1.66% pooled). `w4a16` was flat to slower (−0.90%, −0.08%). `attn-kv` reduced launch count and slightly shortened rounds but emitted fewer tokens per round (−5.66%, −1.18% throughput). Neither isolated kernel result warrants switching the serving profile.
 
-**Behavior:** `scripts/benchmark-matrix.sh --clients 1 --modes quality --sizes 1024,8192 --answer-tokens 1024 --reps 1 --seed 9187 --no-scheduler-cost-cache --profiles tree,w4a16,attn-kv,verify` exited 1. `tree` passed 11/12, missing only the exact `station` value. The other three passed 12/12, as did `control` and `sampling` in the separate policy runs. No errors, blank answers or truncation. The named tool and all retrieval positions passed on every profile.
+**Behavior:** `SCHEDULER_COST_CACHE=0 model/scripts/benchmark-matrix.sh --clients 1 --modes quality --sizes 1024,8192 --answer-tokens 1024 --reps 1 --seed 9187 --profiles tree,w4a16,attn-kv,verify` exited 1. `tree` passed 11/12, missing only the exact `station` value. The other three passed 12/12, as did `control` and `sampling` in the separate policy runs. No errors, blank answers or truncation. The named tool and all retrieval positions passed on every profile.
 
 Repeating the strict JSON case alone with fresh salts at seeds 9187–9191 gave **5/5 on control vs 3/5 on tree**. Both misses returned `Kestrel station` instead of `Kestrel`. The tree export disables asynchronous grammar delivery for branch safety. The server reported zero draft tokens on all five schema calls, vs 165–330 on control. Median request time rose from **1.63 to 9.91 s** and pooled server decode fell from 78.95 to 11.45 tok/s. This is a measured cost of the constrained path, not evidence that an alternate leaf produced the wrong field. Keep `tree` out of structured-output workloads. The separate [independent reference](#independent-nvfp4-packing-and-accumulation) still fails its strict first-position check.
 
@@ -337,16 +339,16 @@ Repeating the strict JSON case alone with fresh salts at seeds 9187–9191 gave 
 # With serving stopped and the control, verify and hidden cores prepared:
 export PARALLEL=1 PREPARE=0 HF_HUB_OFFLINE=1 PREFIX_CACHE_MEMORY_GIB=0 PREFIX_CACHE_DISK_GIB=0
 for profiles in control,verify,dynamic,control control,hidden,control; do
-  scripts/benchmark-matrix.sh --clients 1 --profiles "$profiles" --modes decode \
-    --tokens 128 --reps 2 --seed 9187 --scheduler-detail --no-scheduler-cost-cache
+  SCHEDULER_COST_CACHE=0 model/scripts/benchmark-matrix.sh --clients 1 --profiles "$profiles" --modes decode \
+    --tokens 128 --reps 2 --seed 9187 --scheduler-detail
 done
-scripts/benchmark-matrix.sh --clients 1 --profiles control,hidden,dynamic,verify,control --modes decode \
-  --tokens 320 --reps 3 --seed 16600 --scheduler-detail --no-scheduler-cost-cache
-scripts/benchmark-matrix.sh --clients 1 --profiles control,verify,dynamic,hidden --modes quality \
-  --sizes 1024,8192 --answer-tokens 1024 --reps 3 --seed 9187 --no-scheduler-cost-cache
+SCHEDULER_COST_CACHE=0 model/scripts/benchmark-matrix.sh --clients 1 --profiles control,hidden,dynamic,verify,control --modes decode \
+  --tokens 320 --reps 3 --seed 16600 --scheduler-detail
+SCHEDULER_COST_CACHE=0 model/scripts/benchmark-matrix.sh --clients 1 --profiles control,verify,dynamic,hidden --modes quality \
+  --sizes 1024,8192 --answer-tokens 1024 --reps 3 --seed 9187
 ```
 
-For the 0.7.8 rows, repeat each length and the quality run with just `--profiles control`, adding `--runtime 0.7.8` and the [separately verified `FLARE_BIN`](README.md#verification-width-and-assistant-projection). Export and core are still from 0.7.7. Both new exports started from the same 198 tuning records. All had four slots at export, one active request, BF16 KV and 2,048-token prefill. There were 28 graphs for `hidden`, 30 for `verify` including the extra 4- and 8-row graphs.
+The 0.7.8 rows used `control` for each length and the quality run. Only the runtime changed. The exporter and core were from 0.7.7. Both new exports started from the same 198 tuning records. All had four slots at export, one active request, BF16 KV and 2,048-token prefill. There were 28 graphs for `hidden`, 30 for `verify` including the extra 4- and 8-row graphs.
 
 | Tokens | Profile (runtime) | Pooled tok/s | Median (range) | Code / prose | Server decode tok/s | GPU ms/round | Tokens/round |
 |---:|---|---:|---:|---:|---:|---:|---:|
@@ -369,7 +371,7 @@ The end-to-end gains were **2.05% and 2.12%**; decode-only gains were 2.02% and 
 
 ### Where the time went
 
-- **Verification.** In a separate `scripts/profile.sh verify` Nsight capture, the common graph (23 launches) ran 104 compact K512 MLP kernels and 39 live-window kernels. Fusion removed the 52 standalone activations, bringing the graph from 1,818 to 1,766 kernels. Median span was 88.85 ms; mean proposal and target regions were 11.71 and 77.09 ms. The MLPs alone still took 53.58 ms, comparable to the earlier 53.49 ms control trace. The trace confirms dispatch, not a 2% improvement in the MLPs alone. Four less frequent launches retained the original dense and activation kernels.
+- **Verification.** In a separate `model/scripts/profile.sh verify` Nsight capture, the common graph (23 launches) ran 104 compact K512 MLP kernels and 39 live-window kernels. Fusion removed the 52 standalone activations, bringing the graph from 1,818 to 1,766 kernels. Median span was 88.85 ms; mean proposal and target regions were 11.71 and 77.09 ms. The MLPs alone still took 53.58 ms, comparable to the earlier 53.49 ms control trace. The trace confirms dispatch, not a 2% improvement in the MLPs alone. Four less frequent launches retained the original dense and activation kernels.
 - **Adaptive widths.** In the 320-token run, `dynamic` used widths 1/4/8/16 for 9/146/189/901 rounds. **314 of the 335** width-4/8 rounds were on prose. Mean costs were 86.58 ms at four rows and 88.04 ms at eight, versus 90.02 ms at sixteen. The draft backbone still processes a block. Shorter paths saved little time and committed fewer tokens. These are selected workloads, not identical rows across widths.
 - **Proposal confidence.** In the eager baseline, 612 reached positions with top probability ≥0.9 were accepted 91.8% of the time. At 0.3–0.4 it was 27.3% of 55. Cutting every 16-row round to the first four or eight rows of the **same** proposals would have reduced 3.80 emitted tokens/round to 2.50 or 3.24. That would require round costs below 65.7% or 85.2% of the original to break even. This is a prefix estimate, not a simulation of the scheduler.
 - **Deeper assistant fit.** The [hidden projection study](README.md#offline-diagnosis-and-profiling) trained 27,648 rank-four parameters on 8,179 reached decisions from 64 synthetic prompts. On 2,058 decisions from 16 disjoint prompts, epoch 2 of 8 increased answer-weighted overlap from 65.473% to 65.540% under the same replay arithmetic. On fresh eager trajectories, tokens/round fell from 3.80 to 3.71 (code 4.93 → 5.01; prose 3.07 → 2.93). The signed short run lost 9.2% throughput. Static overlap alone is not a reason to deploy an adapter.
@@ -421,7 +423,7 @@ The roughly 0.9 s outliers in the earlier [matched trials](#matched-single-user-
 
 With saved costs, the excluded warmups took 132 ms of prefill. The first timed request's `timing_refresh` counter then increased by **897.774 and 913.716 ms**, within 3 µs of the respective server prefill times. It was not a cold checkpoint read or extra reasoning. The [Helios refresh policy](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.7/docs/scheduling-runtime-design.md#funded-timing-refresh) lets a stale alternative displace a normal winner. In a separate earlier 32-token Nsight control capture, the outlier was on request four, not request one: a 926 ms, 2,250-kernel prefill graph instead of the usual 131–140 ms, 1,977-kernel graph. Its SiLU grid was 8× larger. That trace establishes different graph work, not the identity of the graph in the timed runs.
 
-For repeatable short sessions use `PARALLEL=1 PREPARE=0 ./start.sh --profile control --no-scheduler-cost-cache` with the service stopped. It leaves saved costs intact but requires new discovery. This fixed **that outlier** on this workload, not steady-state decode; even the accepted lengths varied with scheduling. Do not discard slow samples or assume the same tradeoff for long contexts or concurrent clients.
+For repeatable short sessions use `PARALLEL=1 PREPARE=0 SCHEDULER_COST_CACHE=0 FLARE_PROFILE=control ./start.sh` with the service stopped. It leaves saved costs intact but requires new discovery. This fixed **that outlier** on this workload, not steady-state decode; even the accepted lengths varied with scheduling. Do not discard slow samples or assume the same tradeoff for long contexts or concurrent clients.
 
 ## Matched single-user trials
 
@@ -433,11 +435,11 @@ Unlike the [one-slot trials](#single-user-kernel-and-assistant-trials), these si
 # Prepare the three profiles as in README, then run with serving stopped.
 (
   export PARALLEL=1 PREPARE=0 HF_HUB_OFFLINE=1 PREFIX_CACHE_MEMORY_GIB=0 PREFIX_CACHE_DISK_GIB=0
-  scripts/benchmark-matrix.sh --clients 1 --reps 3 --modes decode --tokens 128 --seed 9187 \
+  model/scripts/benchmark-matrix.sh --clients 1 --reps 3 --modes decode --tokens 128 --seed 9187 \
     --profiles control,tuned-window,projection,distilled,control
-  scripts/benchmark-matrix.sh --clients 1 --reps 3 --modes decode --tokens 320 --seed 16600 \
+  model/scripts/benchmark-matrix.sh --clients 1 --reps 3 --modes decode --tokens 320 --seed 16600 \
     --profiles control,distilled,projection,tuned-window,control
-  scripts/benchmark-matrix.sh --clients 1 --reps 3 --modes quality --sizes 1024,8192 \
+  model/scripts/benchmark-matrix.sh --clients 1 --reps 3 --modes quality --sizes 1024,8192 \
     --answer-tokens 1024 --seed 9187 --profiles control,tuned-window,projection,distilled
 )
 ```
@@ -465,8 +467,8 @@ A separate check used just the same schema task, seeds 9187–9191 and a fresh c
 
 ### Kernel and assistant measurements
 
-- **Compact K512 projections:** `scripts/projections.sh` tested both 16-row layer-zero MLP shapes at input scales 1/32, 1 and 4. All four occupancy choices matched the control's BF16 output bits. In the confirmation run (four warmups, 21 shuffled, L2-flushed samples per tactic), the selected occupancy of one took 728.74 vs 731.23 µs for gate/up and 401.38 vs 408.51 µs for down. These are kernel medians, not generation rates.
-- **Signed graph dispatch:** `scripts/profile.sh` on `control`, `projection` and `tuned-window` captured 23 launches of each most frequent speculative graph, 1,818 kernels per launch. Median spans were 89.06, 88.78 and 88.62 ms respectively. All 104 dense MLP calls used compact K512 on the common `projection` graph (53.00 ms mean sum vs 53.49 ms for control); the two less frequent graphs retained the original kernels. `tuned-window` ran 39 live-window kernels per replay. Node tracing includes warmup and is separate from throughput testing.
+- **Compact K512 projections:** `model/scripts/projections.sh` tested both 16-row layer-zero MLP shapes at input scales 1/32, 1 and 4. All four occupancy choices matched the control's BF16 output bits. In the confirmation run (four warmups, 21 shuffled, L2-flushed samples per tactic), the selected occupancy of one took 728.74 vs 731.23 µs for gate/up and 401.38 vs 408.51 µs for down. These are kernel medians, not generation rates.
+- **Signed graph dispatch:** `model/scripts/profile.sh` on `control`, `projection` and `tuned-window` captured 23 launches of each most frequent speculative graph, 1,818 kernels per launch. Median spans were 89.06, 88.78 and 88.62 ms respectively. All 104 dense MLP calls used compact K512 on the common `projection` graph (53.00 ms mean sum vs 53.49 ms for control); the two less frequent graphs retained the original kernels. `tuned-window` ran 39 live-window kernels per replay. Node tracing includes warmup and is separate from throughput testing.
 - **DFlash2:** the [distillation commands](README.md#offline-diagnosis-and-profiling) fit 4,096 rank-eight successor-table parameters on 8,179 reached positions from 64 synthetic prompts. Another 16 prompts (2,058 positions) selected epoch 1 of 12. Even this best epoch missed the original answer-weighted overlap, 65.40% vs 65.47%. In fresh eager rounds on the four benchmark prompts twice, tokens/round fell from 3.80 to 3.39. The signed runs also needed more rounds. This was a targeted assistant update, not a retrain of the 30B model.
 
 ## Single-user kernel and assistant trials
@@ -476,12 +478,12 @@ A separate check used just the same schema task, seeds 9187–9191 and a fresh c
 ```sh
 # With serving stopped, prepare the seven separate trials once.
 for p in solo swiglu window norm-rope fused calibrated selector; do
-  scripts/prepare.sh --profile "$p" || break
+  PARALLEL=1 FLARE_PROFILE="$p" scripts/prepare.sh || break
 done
 profiles=control,solo,swiglu,window,norm-rope,fused,calibrated,selector
-PARALLEL=1 PREPARE=0 HF_HUB_OFFLINE=1 scripts/benchmark-matrix.sh \
+PARALLEL=1 PREPARE=0 HF_HUB_OFFLINE=1 model/scripts/benchmark-matrix.sh \
   --profiles "$profiles,solo,control" --clients 1 --modes decode --reps 3 --tokens 128 --seed 9187
-PARALLEL=1 PREPARE=0 HF_HUB_OFFLINE=1 scripts/benchmark-matrix.sh \
+PARALLEL=1 PREPARE=0 HF_HUB_OFFLINE=1 model/scripts/benchmark-matrix.sh \
   --profiles "$profiles" --clients 1 --modes quality --reps 1 --sizes 1024,8192 --answer-tokens 1024 --seed 9187
 ```
 
@@ -509,9 +511,9 @@ All 120 timed requests reached 128 tokens without cache hits or sampling clamps.
 ### Draft prediction and rejection depth
 
 ```sh
-scripts/study.sh --profile solo --fit work/adapter.json --receipt work/solo-study.json --tokens 128 --reps 2
+model/scripts/study.sh --profile solo --fit work/adapter.json --receipt work/solo-study.json --tokens 128 --reps 2
 for p in calibrated selector; do
-  scripts/study.sh --profile "$p" --receipt "work/$p-study.json" --tokens 128 --reps 2
+  model/scripts/study.sh --profile "$p" --receipt "work/$p-study.json" --tokens 128 --reps 2
 done
 ```
 
@@ -530,7 +532,7 @@ For `solo`, 80 rounds rejected the first proposal and 71 rejected the second. Co
 ### CUDA graph measurements
 
 ```sh
-for p in control solo fused; do scripts/profile.sh "$p" "work/trace-$p"; done
+for p in control solo fused; do model/scripts/profile.sh "$p" "work/trace-$p"; done
 ```
 
 Nsight Systems 2025.3.2, CUDA node tracing, one warmup plus four 32-token serial requests, seed 9187. The most frequent speculative graph for each profile is shown; capture includes startup and warmup. These are **instrumented** timings, not throughput measurements. The proposal region ends with the selector walk; the target region ends at the start of target top-k. Kernel-category durations can overlap and should not be added to these regions.
@@ -546,7 +548,7 @@ On the control, mean verification-to-commit was 0.14 ms, the tail 1.20 ms and ga
 ## Verification capacity
 
 ```sh
-scripts/benchmark-matrix.sh --profiles control,fixed32,balanced,adaptive,fixed64,wide,batch8,control \
+model/scripts/benchmark-matrix.sh --profiles control,fixed32,balanced,adaptive,fixed64,wide,batch8,control \
   --clients 1,4 --reps 3 --tokens 128 --seed 9187
 ```
 
@@ -570,7 +572,7 @@ The 16-row fixed control spent 367 of 375 four-client speculative replays on bat
 ### Longer four-client confirmation
 
 ```sh
-scripts/benchmark-matrix.sh --profiles control,fixed64,batch8 --modes decode \
+model/scripts/benchmark-matrix.sh --profiles control,fixed64,batch8 --modes decode \
   --clients 4 --reps 3 --tokens 320 --seed 16600
 ```
 
@@ -586,9 +588,9 @@ All 36 timed requests had zero prompt reuse, no sampling clamps and exactly 320 
 
 ```sh
 for profile in control prefill4k prefill8k; do
-  scripts/benchmark-matrix.sh --profiles "$profile" --modes prefill \
+  model/scripts/benchmark-matrix.sh --profiles "$profile" --modes prefill \
     --sizes 8192,32768,131072 --answer-tokens 32 --reps 2 --seed 9187
-  scripts/benchmark-matrix.sh --profiles "$profile" --modes quality \
+  model/scripts/benchmark-matrix.sh --profiles "$profile" --modes quality \
     --sizes 32768 --answer-tokens 1024 --reps 1 --seed 9187
 done
 ```
@@ -610,7 +612,7 @@ In separate runs each profile passed **9/9** tasks with no blanks, errors or tru
 ```sh
 # Repeat with (memory,disk) in GiB set to (0,0), (4,0) and (0,4) separately.
 CONTEXT=36864 PREFIX_CACHE_WORK_PERCENT=20 PREFIX_CACHE_MEMORY_GIB=4 PREFIX_CACHE_DISK_GIB=0 \
-  scripts/benchmark-matrix.sh --profiles control --modes cache --cache-clients 4 \
+  model/scripts/benchmark-matrix.sh --profiles control --modes cache --cache-clients 4 \
   --sizes 8192 --reps 2 --answer-tokens 512 --seed 9187
 ```
 
@@ -630,7 +632,7 @@ At Flare's default 5% checkpoint-work allowance, the changed question missed on 
 
 ```sh
 CONTEXT=36864 PREFIX_CACHE_WORK_PERCENT=20 PREFIX_CACHE_MEMORY_GIB=4 \
-  scripts/benchmark-matrix.sh --profiles fixed64 --modes decode,cache,quality \
+  model/scripts/benchmark-matrix.sh --profiles fixed64 --modes decode,cache,quality \
     --clients 4 --cache-clients 4 --sizes 8192 --reps 1 --tokens 128 --answer-tokens 1024 --seed 9187
 ```
 
@@ -641,7 +643,7 @@ A separate schema-only check ran seeds 9187–9191, one fresh salt per request, 
 ## Reasoning cost
 
 ```sh
-scripts/benchmark-matrix.sh --profiles control --modes reasoning --reps 1 --seed 9187
+model/scripts/benchmark-matrix.sh --profiles control --modes reasoning --reps 1 --seed 9187
 ```
 
 Four short, exact-answer problems per effort, one request at a time. The allowance includes reasoning and is a maximum, not a target. Time to first token includes hidden tokens; visible time waits for non-whitespace answer content. Rates use elapsed request time, excluding separate token-count calls.
@@ -658,9 +660,9 @@ No blank or truncated answers. For these tasks, `low` was the clear latency choi
 ## Served behavioral qualification
 
 ```sh
-scripts/benchmark-matrix.sh --profiles native,control,fixed64,batch8 --modes quality \
+model/scripts/benchmark-matrix.sh --profiles native,control,fixed64,batch8 --modes quality \
   --sizes 1024,8192 --answer-tokens 1024 --reps 1 --seed 9187 --output work/behavior
-scripts/qualify.sh --compare work/behavior/01-native-quality.json work/behavior/03-fixed64-quality.json
+model/scripts/qualify.sh --compare work/behavior/01-native-quality.json work/behavior/03-fixed64-quality.json
 ```
 
 `glimmer-behavior-v2`, one seed, temperature 1.0 and `low` effort. Each profile passed all 12 tasks with zero blanks, truncations or request errors. The literal and paraphrased ledger tests recovered every requested value at all three positions. Prepared lengths including the separate ticket/lot sum tasks ranged from 1,007–1,019 and 8,170–8,190 tokens. The remaining tasks were exact output, arithmetic, calendar math, integer-function correctness, strict JSON and a named function call.
@@ -676,13 +678,13 @@ An initial probe with `strict: true` on a function failed on all four profiles: 
 
 ## SGLang comparison on the same uncensored checkpoint
 
-The [pinned Spark image](https://github.com/AdrianBinDC/Muse-Glimmer-1.5-30B-NVFP4-SGLang-DGX-Spark) loaded all five verified target shards and the matching DFlash2 assistant. `scripts/sglang.sh --profile c8 --wait-timeout 900` used eight slots, an eight-token speculative block, BF16 KV, FlashInfer attention, Marlin FP4, a 524,288-token context setting and 0.70 static memory fraction. The service reported that fused KV materialization was unavailable for its quantized projection and fused selection required SM100. Startup and kernel tuning are excluded.
+The [pinned Spark image](https://github.com/AdrianBinDC/Muse-Glimmer-1.5-30B-NVFP4-SGLang-DGX-Spark) loaded all five verified target shards and the matching DFlash2 assistant. `model/scripts/sglang.sh --profile c8 --wait-timeout 900` used eight slots, an eight-token speculative block, BF16 KV, FlashInfer attention, Marlin FP4, a 524,288-token context setting and 0.70 static memory fraction. The service reported that fused KV materialization was unavailable for its quantized projection and fused selection required SM100. Startup and kernel tuning are excluded.
 
 ```sh
 # Run against the dedicated SGLang server. Use a fresh private receipt path per run.
-scripts/benchmark.sh --backend sglang --mode decode --clients 4 --lanes 4 \
+model/scripts/benchmark.sh --backend sglang --mode decode --clients 4 --lanes 4 \
   --reps 3 --tokens 128 --seed 9187 --receipt work/sglang-four.json
-scripts/qualify.sh --backend sglang --sizes 1024,8192 --tokens 1024 \
+model/scripts/qualify.sh --backend sglang --sizes 1024,8192 --tokens 1024 \
   --reps 1 --seed 9187 --receipt work/sglang-quality.json
 ```
 
@@ -706,10 +708,10 @@ SGLang passed **11/11** tasks at 1K/8K and **8/8** with `--sizes 32768`, includi
 
 ```sh
 for profile in control pdl splitk control; do
-  scripts/benchmark-matrix.sh --profiles "$profile" --modes decode --clients 1,4 \
+  model/scripts/benchmark-matrix.sh --profiles "$profile" --modes decode --clients 1,4 \
     --reps 3 --tokens 128 --seed 9187
   if test "$profile" != control; then
-    scripts/benchmark-matrix.sh --profiles "$profile" --modes quality \
+    model/scripts/benchmark-matrix.sh --profiles "$profile" --modes quality \
       --sizes 1024,8192 --answer-tokens 1024 --reps 1 --seed 9187
   fi
 done
@@ -747,7 +749,7 @@ FP8 passed 12/12 at 1K/8K and 9/9 at 32K, including the named call, exact JSON v
 
 ```sh
 # Serving must be stopped. Use a new output path.
-scripts/qualify.sh --numerical --receipt work/numerical.json
+model/scripts/qualify.sh --numerical --receipt work/numerical.json
 ```
 
 **The strict numerical gate failed (exit 1).** The verified checkpoint ran end to end with all logits finite. In the five-token incremental probe, the first position after a one-token prefill produced top-1 ID 2084 versus reference 2182 (cosine 0.980453; minimum required 0.99). Top-two margins were 0.25 and 0.8125 respectively. Positions 2–5 matched top-1 with cosine ≥0.993688. At position 5, single prefill and incremental decode agreed on ID 13796.
@@ -759,10 +761,10 @@ The reference uses Transformers eager attention and checkpoint-prescribed NVFP4 
 ### First-position isolation
 
 ```sh
-scripts/qualify.sh --numerical --numerical-mode trace --receipt work/trace-rows.json
-scripts/qualify.sh --numerical --numerical-mode long --receipt work/control-long.json
+model/scripts/qualify.sh --numerical --numerical-mode trace --receipt work/trace-rows.json
+model/scripts/qualify.sh --numerical --numerical-mode long --receipt work/control-long.json
 for p in swiglu norm-rope fused; do
-  scripts/qualify.sh --numerical --numerical-profile "$p" --receipt "work/$p-numerical.json"
+  model/scripts/qualify.sh --numerical --numerical-profile "$p" --receipt "work/$p-numerical.json"
 done
 ```
 
@@ -783,7 +785,7 @@ The evidence shows shape and arithmetic sensitivity, not a single proven fault i
 
 ### Independent NVFP4 packing and accumulation
 
-Run `scripts/precision.sh --receipt work/precision.json` with the server stopped and a fresh output path. This first-position diagnostic reads the actual layer inputs and packed activation scratch from the uncompiled TP1 BF16-KV target. It decodes checkpoint weights independently, using explicit E2M1 and E4M3FN tables, FP64 dot products, and nearest-even rounding. It does **not** change the serving kernels or the qualification reference. Three warm uninstrumented observations and the instrumented one produced identical logits.
+Run `model/scripts/precision.sh --receipt work/precision.json` with the server stopped and a fresh output path. This first-position diagnostic reads the actual layer inputs and packed activation scratch from the uncompiled TP1 BF16-KV target. It decodes checkpoint weights independently, using explicit E2M1 and E4M3FN tables, FP64 dot products, and nearest-even rounding. It does **not** change the serving kernels or the qualification reference. Three warm uninstrumented observations and the instrumented one produced identical logits.
 
 - **Activation packing:** across 104 MLP inputs the software model that rounds intermediate operations to FP32 matched **all 1,384,448 E2M1 values and 86,528 scale bytes**. Choosing nearest-even at exact physical thresholds instead changed 1,155 values and 105 scales. Higher precision is not the same as reproducing GPU arithmetic.
 - **Accumulation:** holding the actual pack and FP32 output scale fixed, a single rounding from FP64 to BF16 differed at 16 output values across the 156 MLP projections. Rounding the FP64 sum to FP32, multiplying by the scale in FP32, then casting to BF16 matched every value. That result does not uniquely identify the hardware accumulation order. For the 261 W4A16 projections (including the vocabulary head), the same FP32 epilogue still left **951 differing BF16 values at 201 sites**, starting in layer 0. The first attention differences occur before activation packing in the MLP.
@@ -793,7 +795,7 @@ One GB10 run took 102.4 s for the paired checkpoint reads and comparisons, 96.2 
 
 ### Software replay of the first position
 
-The extended `scripts/precision.sh` study tested four W4A16 accumulation models against the same BF16 inputs. It used checkpoint data and the prepared geometry, not the b12x projection kernels. The best fit was a [published H100/B200-style arithmetic hypothesis](https://arxiv.org/abs/2512.07004v2): group 16 products, align unnormalized products and the previous accumulator to a common exponent with 25 fractional bits, truncate toward zero, and truncate the sum to FP32. Dense and vocabulary projections use different K orders and reductions.
+The extended `model/scripts/precision.sh` study tested four W4A16 accumulation models against the same BF16 inputs. It used checkpoint data and the prepared geometry, not the b12x projection kernels. The best fit was a [published H100/B200-style arithmetic hypothesis](https://arxiv.org/abs/2512.07004v2): group 16 products, align unnormalized products and the previous accumulator to a common exponent with 25 fractional bits, truncate toward zero, and truncate the sum to FP32. Dense and vocabulary projections use different K orders and reductions.
 
 | W4A16 model | BF16 mismatches | Previously wrong values fixed | New mismatches |
 |---|---:|---:|---:|
@@ -820,7 +822,7 @@ The last replay matched **every first-position logit**. The FP64 vector report c
 
 ### Independent multi-position replay
 
-`scripts/precision.sh --positions --receipt work/positions.json` repeated the uncompiled target prefill with 128 prepared rows, then ran two separate Transformers passes per prompt: the original pinned NVFP4 reference and a software replay using the measured W4A16 geometry, 25-bit accumulation hypothesis, staged W4A4 arithmetic and padded norms. Neither reference consumed native activations or KV. The earlier native logits were **reprojected** from their real prefill hidden rows with the prepared one-row head. Only the last position is directly emitted. For each probe all three warmed terminal observations, the instrumented terminal and its reprojection agreed exactly.
+`model/scripts/precision.sh --positions --receipt work/positions.json` repeated the uncompiled target prefill with 128 prepared rows, then ran two separate Transformers passes per prompt: the original pinned NVFP4 reference and a software replay using the measured W4A16 geometry, 25-bit accumulation hypothesis, staged W4A4 arithmetic and padded norms. Neither reference consumed native activations or KV. The earlier native logits were **reprojected** from their real prefill hidden rows with the prepared one-row head. Only the last position is directly emitted. For each probe all three warmed terminal observations, the instrumented terminal and its reprojection agreed exactly.
 
 | Compared to native prefill | Prompt length | Exact logit vectors | Same top-1 | Same top-1 and cosine ≥ 0.99 | Min cosine |
 |---|---:|---:|---:|---:|---:|
@@ -835,7 +837,7 @@ The unchanged reference still misses the original first-position test (2182 vs 2
 
 ### Multi-token attention arithmetic
 
-`scripts/precision.sh --attention-replay --receipt work/attention.json` repeats the [independent checkpoint replay](#independent-multi-position-replay) on 5, 8 and 4 tokens (17 positions). The checkpoint replays use the same projection geometry and padded norms. The uninstrumented native last logits repeated exactly; earlier positions use real prefill hidden rows reprojected with the prepared head. No observed activations are injected into the checkpoint-only paths. All logit comparisons were finite. The timings below are **not** service measurements.
+`model/scripts/precision.sh --attention-replay --receipt work/attention.json` repeats the [independent checkpoint replay](#independent-multi-position-replay) on 5, 8 and 4 tokens (17 positions). The checkpoint replays use the same projection geometry and padded norms. The uninstrumented native last logits repeated exactly; earlier positions use real prefill hidden rows reprojected with the prepared head. No observed activations are injected into the checkpoint-only paths. All logit comparisons were finite. The timings below are **not** service measurements.
 
 | Checkpoint replay vs native prefill | Layer-0 attention values different | Full logits exact | Top-1 matches | Top-1 and cosine ≥0.99 | Minimum cosine |
 |---|---:|---:|---:|---:|---:|
@@ -870,7 +872,7 @@ The extended `trace` compares all 208 centered norms (four per layer) on **ident
 | Sum × reciprocal | 100 | 7 | 14 / 11 |
 | Fixed FP32 tree | 0 | 0 | 15 / 15 |
 
-Stable reduction removed the observed shape sensitivity but was **not** more accurate against rounded FP64. `scripts/qualify.sh --numerical --numerical-profile stable` ran on the uncompiled target. All top-1 predictions matched the unchanged independent reference, including **2182** at position one. The first cosine fell from 0.980453 to **0.975051** (maximum absolute logit error 5.203125); this still fails the 0.99 gate. The remaining short comparisons passed (minimum 0.990557), as did the long 2,048/4,096-token checks (minimum 0.996975). Both the original `trace` and `stable` commands exited 1. Stable arithmetic is diagnostic only, not used by any signed profile.
+Stable reduction removed the observed shape sensitivity but was **not** more accurate against rounded FP64. `model/scripts/qualify.sh --numerical --numerical-profile stable` ran on the uncompiled target. All top-1 predictions matched the unchanged independent reference, including **2182** at position one. The first cosine fell from 0.980453 to **0.975051** (maximum absolute logit error 5.203125); this still fails the 0.99 gate. The remaining short comparisons passed (minimum 0.990557), as did the long 2,048/4,096-token checks (minimum 0.996975). Both the original `trace` and `stable` commands exited 1. Stable arithmetic is diagnostic only, not used by any signed profile.
 
 ## Applicability of upstream changes
 

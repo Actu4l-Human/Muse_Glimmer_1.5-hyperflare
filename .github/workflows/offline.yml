@@ -1,0 +1,67 @@
+name: Offline checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository != 'Actu4l-Human/hyperflare-template'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # The exporter's pinned interpreter and the Spark system Python.
+        python: ['3.12', '3.14']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Check native launch, core preparation and clients
+        run: scripts/check-offline.sh
+      - name: Install optional media decoders
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r requirements/media.txt
+          python -m pip check
+      - name: Exercise isolated image, video and PDF conversion
+        working-directory: tools
+        run: |
+          python -B -c 'import av, pypdfium2, PIL, ctypes; ctypes.CDLL("libseccomp.so.2")'
+          python -B -m unittest test_media_input test_video_worker test_pdf_worker \
+            test_document_input test_media_gateway test_media_cases test_bench_media test_pdfcheck
+
+  model:
+    if: github.repository != 'Actu4l-Human/hyperflare-template'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Run model checks
+        run: if [ -f model/ci.sh ]; then bash model/ci.sh; fi
+
+  patches:
+    if: github.repository != 'Actu4l-Human/hyperflare-template'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Check patch stacks against every pinned release
+        run: python scripts/check-patches.py

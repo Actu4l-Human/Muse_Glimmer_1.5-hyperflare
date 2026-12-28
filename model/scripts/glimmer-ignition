@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# scripts/prepare.sh runs this in place of the managed Ignition for experimental profiles.
+# glimmer_prepare.py replaces only the executable and keeps every export argument.
+set -euo pipefail
+exec python3 -IB "$(dirname "$(readlink -f "$0")")/../tools/glimmer_prepare.py" exec-export "$@"

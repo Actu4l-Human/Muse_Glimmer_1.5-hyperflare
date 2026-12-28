@@ -1,0 +1,1122 @@
+diff --git a/helios/src/scheduler.rs b/helios/src/scheduler.rs
+index f5507ebf3bfd2bc1b1ea0bfb709b3d7c5ef847fe..99902651bef40eaf9ea8aa5c589919e583eff9e8 100644
+--- a/helios/src/scheduler.rs
++++ b/helios/src/scheduler.rs
+@@ -319,6 +319,7 @@ struct ConditionedWindow {
+     #[cfg(any(feature = "server", test))]
+     token_start: usize,
+     prefill_end: usize,
++    conditioned_end: usize,
+     #[cfg(any(feature = "server", test))]
+     features: Vec<std::ops::Range<usize>>,
+     patches: VecDeque<usize>,
+@@ -408,6 +409,23 @@ impl LiveRequest {
+         self.checkpoints.clone()
+     }
+ 
++    fn conditioned_features_consumed(&self) -> bool {
++        self.image_slot.is_some()
++            && self.conditioned_windows.len() == 1
++            && self.vision_patches.is_empty()
++            && self
++                .conditioned_windows
++                .front()
++                .is_some_and(|window| self.consumed_tokens >= window.conditioned_end as u64)
++    }
++
++    fn take_conditioned_image_slot(&mut self) -> Option<(usize, Fence)> {
++        if !self.conditioned_features_consumed() {
++            return None;
++        }
++        self.image_slot.take().map(|slot| (slot, self.last_use))
++    }
++
+     fn prefill_kind(&self) -> GraphKind {
+         if self.prompt_logprobs { GraphKind::ScoredPrefill } else { GraphKind::Prefill }
+     }
+@@ -941,6 +959,7 @@ pub struct RequestScheduler {
+     prefix_topology_epoch: u64,
+     cached_shared_pages: std::cell::Cell<(u64, usize)>,
+     retired: Vec<RetiredRequest>,
++    pending_image_releases: Vec<(usize, Fence)>,
+     submissions: BTreeMap<Fence, Submission>,
+     completed: Fence,
+     submitted: Fence,
+@@ -1065,6 +1084,7 @@ impl RequestScheduler {
+             prefix_topology_epoch: 0,
+             cached_shared_pages: std::cell::Cell::new((u64::MAX, 0)),
+             retired: Vec::new(),
++            pending_image_releases: Vec::new(),
+             submissions: BTreeMap::new(),
+             completed: Fence(0),
+             submitted: Fence(0),
+@@ -2018,6 +2038,9 @@ impl RequestScheduler {
+     pub fn completed(&self) -> Fence {
+         self.completed
+     }
++    pub fn snapshot_publications(&self) -> u64 {
++        self.stats.snapshot_publications
++    }
+     pub fn submitted(&self) -> Fence {
+         self.submitted
+     }
+@@ -2693,6 +2716,7 @@ impl RequestScheduler {
+                 .is_some_and(|diff| diff.rgb_buf_owner.is_some())
+             || !self.cache.pending_retirement().is_empty()
+             || !self.retired.is_empty()
++            || !self.pending_image_releases.is_empty()
+             || !self.tickets.is_empty()
+             || self.cache.has_pins()
+     }
+@@ -2712,6 +2736,10 @@ impl RequestScheduler {
+         !self.free_image_slots.is_empty()
+     }
+ 
++    pub fn free_image_slot_count(&self) -> usize {
++        self.free_image_slots.len()
++    }
++
+     pub fn set_audio_input_slots(&mut self, slots: usize) {
+         self.free_audio_slots = (0..slots).collect();
+     }
+@@ -3803,27 +3831,30 @@ impl RequestScheduler {
+ 
+     /// Partitions ordered `(index, input)` pairs into contiguous `inputs` index ranges
+     /// whose total feature count fits within `capacity`, paired with each window's
+-    /// `prefill_end` (`next_window.token_span.start`, or `prompt_tokens` for the last).
++    /// `prefill_end` (`next_window.token_span.start`, or `prompt_tokens` for the last)
++    /// and the end of its last conditioned input token span.
+     #[cfg(any(feature = "server", test))]
+     fn partition_conditioned_windows<'a>(
+         inputs: impl IntoIterator<Item = (usize, &'a ConditionedInput)>,
+         capacity: usize,
+         prompt_tokens: usize,
+-    ) -> Vec<(std::ops::Range<usize>, usize)> {
++    ) -> Vec<(std::ops::Range<usize>, usize, usize)> {
+         if capacity == 0 {
+             return Vec::new();
+         }
+-        let mut windows: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
++        let mut windows: Vec<(std::ops::Range<usize>, usize, usize)> = Vec::new();
+         let mut features = 0usize;
+         for (index, input) in inputs {
+             if windows.is_empty() || features + input.feature_range.len() > capacity {
+                 if let Some(previous) = windows.last_mut() {
+                     previous.1 = input.token_span.start;
+                 }
+-                windows.push((index..index, prompt_tokens));
++                windows.push((index..index, prompt_tokens, input.token_span.end));
+                 features = 0;
+             }
+-            windows.last_mut().unwrap().0.end = index + 1;
++            let window = windows.last_mut().unwrap();
++            window.0.end = index + 1;
++            window.2 = window.2.max(input.token_span.end);
+             features += input.feature_range.len();
+         }
+         windows
+@@ -3847,7 +3878,7 @@ impl RequestScheduler {
+             prompt_tokens,
+         )
+         .into_iter()
+-        .map(|(_, prefill_end)| prefill_end)
++        .map(|(_, prefill_end, _)| prefill_end)
+         .collect();
+         ends.sort_unstable();
+         ends.dedup();
+@@ -3897,9 +3928,10 @@ impl RequestScheduler {
+             request.prompt_tokens,
+         )
+         .into_iter()
+-        .map(|(range, prefill_end)| ConditionedWindow {
++        .map(|(range, prefill_end, conditioned_end)| ConditionedWindow {
+             token_start: inputs[range.start].token_span.start,
+             prefill_end,
++            conditioned_end,
+             features: inputs[range.clone()]
+                 .iter()
+                 .map(|input| input.feature_range.clone())
+@@ -5087,8 +5119,14 @@ impl RequestScheduler {
+         }
+         for lane in &step.lanes {
+             let pending = self.pending_token_ceiling(lane.request) as u64;
+-            if let Ok(request) = self.request_mut(lane.request) {
++            let released = if let Ok(request) = self.request_mut(lane.request) {
+                 request.scheduled_consumed = request.consumed_tokens.saturating_add(pending);
++                request.take_conditioned_image_slot()
++            } else {
++                None
++            };
++            if let Some(released) = released {
++                self.pending_image_releases.push(released);
+             }
+         }
+         self.advance_retirement(fence)?;
+@@ -5322,6 +5360,15 @@ impl RequestScheduler {
+             }
+         }
+         self.retired = waiting;
++        let mut waiting = Vec::new();
++        for (slot, through) in std::mem::take(&mut self.pending_image_releases) {
++            if through <= fence {
++                self.free_image_slots.insert(slot);
++            } else {
++                waiting.push((slot, through));
++            }
++        }
++        self.pending_image_releases = waiting;
+         self.reclaim_retired_diffusion_slots(fence);
+         Ok(())
+     }
+diff --git a/helios/src/scheduler/diffusion.rs b/helios/src/scheduler/diffusion.rs
+index b2a36818aeee075e1814629f37752e9daeff868d..15044a128a5eb29f3c7f4b0f63b120d0bad39e95 100644
+--- a/helios/src/scheduler/diffusion.rs
++++ b/helios/src/scheduler/diffusion.rs
+@@ -908,6 +908,7 @@ impl RequestScheduler {
+             prefix_topology_epoch: 0,
+             cached_shared_pages: std::cell::Cell::new((u64::MAX, 0)),
+             retired: Vec::new(),
++            pending_image_releases: Vec::new(),
+             submissions: BTreeMap::new(),
+             completed: Fence(0),
+             submitted: Fence(0),
+diff --git a/helios/src/scheduler/vision_window_tests.rs b/helios/src/scheduler/vision_window_tests.rs
+index cdb6ef5f7f63ee3dabceeba80ce0ba0b0e5df219..d2494fa4e502cde306131c53db42071674a2e2b0 100644
+--- a/helios/src/scheduler/vision_window_tests.rs
++++ b/helios/src/scheduler/vision_window_tests.rs
+@@ -597,3 +597,300 @@ fn an_external_checkpoint_pin_keeps_window_storage_failure_retryable() {
+     assert!(scheduler.cache.checkpoint(checkpoint).is_err());
+     scheduler.cancel(handle).unwrap();
+ }
++
++fn aligned_conditioned_inputs() -> Vec<ConditionedInput> {
++    vec![ConditionedInput {
++        token_span: 0..4096,
++        feature_range: 0..1024,
++        patches: 4096,
++    }]
++}
++
++#[test]
++fn final_conditioned_feature_consumption_releases_image_slot_before_prompt_end() {
++    let mut scheduler = scheduler(64, 1);
++    let images = aligned_conditioned_inputs();
++    let handle = admit(&mut scheduler, &images);
++    let slot = scheduler.request(handle).unwrap().image_slot.unwrap();
++    assert_eq!(scheduler.free_image_slot_count(), 0);
++    let mut released_before_prompt_end = false;
++    for _ in 0..100 {
++        let request = scheduler.request(handle).unwrap();
++        if request.phase == RequestPhase::Finishing {
++            break;
++        }
++        let executed = step(&mut scheduler, handle);
++        let request = scheduler.request(handle).unwrap();
++        if (request.consumed_tokens as usize) < 4096 {
++            assert_eq!(
++                request.image_slot,
++                Some(slot),
++                "image slot must be retained until the conditioned span is consumed"
++            );
++            assert_eq!(scheduler.free_image_slot_count(), 0);
++        } else {
++            assert_eq!(request.image_slot, None);
++            assert_eq!(scheduler.free_image_slot_count(), 1);
++            if request.consumed_tokens as usize == 4096 {
++                assert_eq!(executed.kind, GraphKind::Prefill);
++                assert_eq!(request.phase, RequestPhase::Prefill);
++                assert_eq!(request.prompt_tokens, 4119);
++                released_before_prompt_end = true;
++            }
++        }
++    }
++    assert!(released_before_prompt_end);
++    assert_eq!(scheduler.free_image_slot_count(), 1);
++    scheduler.cancel(handle).unwrap();
++    assert_eq!(scheduler.free_image_slot_count(), 1);
++}
++
++#[test]
++fn image_slot_release_waits_for_the_last_committed_fence() {
++    let mut scheduler = scheduler(64, 1);
++    let images = aligned_conditioned_inputs();
++    let handle = admit(&mut scheduler, &images);
++    let slot = scheduler.request(handle).unwrap().image_slot.unwrap();
++    assert_eq!(scheduler.request(handle).unwrap().image_slot, Some(slot));
++    let mut released = false;
++    for _ in 0..100 {
++        let (first, first_fence, first_records) = commit_step(&mut scheduler, handle);
++        if first.kind == GraphKind::Prefill
++            && first.lanes[0].start_position == 0
++            && first.lanes[0].tokens == 4096
++        {
++            let (trailing, trailing_fence, trailing_records) = commit_step(&mut scheduler, handle);
++            assert_eq!(trailing.kind, GraphKind::Prefill);
++            assert_eq!(trailing.lanes[0].start_position, 4096);
++            assert_eq!(trailing.lanes[0].tokens, 23);
++            assert!(trailing_fence > first_fence);
++
++            let first_ns = first.estimated_duration_ns();
++            scheduler.advance_to(scheduler.now_ns + first_ns).unwrap();
++            let mut first_timing = ExecutionTiming::default();
++            first_timing.gpu_ns[0] = Some(first_ns);
++            first_timing.wall_ns = first_ns;
++            let generated = scheduler
++                .complete(first_fence, &first_records, first_timing)
++                .unwrap();
++            for token in generated {
++                scheduler
++                    .published_output(token.request, first_fence)
++                    .unwrap();
++            }
++            let request = scheduler.request(handle).unwrap();
++            assert_eq!(request.consumed_tokens, 4096);
++            assert_eq!(request.image_slot, None);
++            assert_eq!(
++                scheduler.free_image_slot_count(),
++                0,
++                "image slot must stay unavailable until its last-use fence completes"
++            );
++            assert!(!scheduler.has_available_image_slot());
++
++            let trailing_ns = trailing.estimated_duration_ns();
++            scheduler
++                .advance_to(scheduler.now_ns + trailing_ns)
++                .unwrap();
++            let mut trailing_timing = ExecutionTiming::default();
++            trailing_timing.gpu_ns[0] = Some(trailing_ns);
++            trailing_timing.wall_ns = trailing_ns;
++            let generated = scheduler
++                .complete(trailing_fence, &trailing_records, trailing_timing)
++                .unwrap();
++            for token in generated {
++                scheduler
++                    .published_output(token.request, trailing_fence)
++                    .unwrap();
++            }
++            let request = scheduler.request(handle).unwrap();
++            assert_eq!(request.consumed_tokens, 4119);
++            assert_eq!(request.image_slot, None);
++            assert_eq!(scheduler.free_image_slot_count(), 1);
++            assert!(scheduler.has_available_image_slot());
++            released = true;
++            break;
++        }
++        let ns = first.estimated_duration_ns();
++        scheduler.advance_to(scheduler.now_ns + ns).unwrap();
++        let mut timing = ExecutionTiming::default();
++        timing.gpu_ns[0] = Some(ns);
++        timing.wall_ns = ns;
++        let generated = scheduler
++            .complete(first_fence, &first_records, timing)
++            .unwrap();
++        for token in generated {
++            scheduler
++                .published_output(token.request, first_fence)
++                .unwrap();
++        }
++    }
++    assert!(released);
++    assert_eq!(scheduler.free_image_slot_count(), 1);
++    scheduler.cancel(handle).unwrap();
++    assert_eq!(scheduler.free_image_slot_count(), 1);
++}
++
++#[test]
++fn cancelling_between_fences_keeps_image_slot_release_pending_until_trailing_fence() {
++    let mut scheduler = scheduler(64, 1);
++    let images = aligned_conditioned_inputs();
++    let handle = admit(&mut scheduler, &images);
++    let slot = scheduler.request(handle).unwrap().image_slot.unwrap();
++    let mut cancelled = false;
++    for _ in 0..100 {
++        let (first, first_fence, first_records) = commit_step(&mut scheduler, handle);
++        if first.kind == GraphKind::Prefill
++            && first.lanes[0].start_position == 0
++            && first.lanes[0].tokens == 4096
++        {
++            let (trailing, trailing_fence, trailing_records) = commit_step(&mut scheduler, handle);
++            assert_eq!(trailing.kind, GraphKind::Prefill);
++            assert_eq!(trailing.lanes[0].start_position, 4096);
++            assert_eq!(trailing.lanes[0].tokens, 23);
++            assert!(trailing_fence > first_fence);
++
++            let first_ns = first.estimated_duration_ns();
++            scheduler.advance_to(scheduler.now_ns + first_ns).unwrap();
++            let mut first_timing = ExecutionTiming::default();
++            first_timing.gpu_ns[0] = Some(first_ns);
++            first_timing.wall_ns = first_ns;
++            let generated = scheduler
++                .complete(first_fence, &first_records, first_timing)
++                .unwrap();
++            for token in generated {
++                scheduler
++                    .published_output(token.request, first_fence)
++                    .unwrap();
++            }
++            let request = scheduler.request(handle).unwrap();
++            assert_eq!(request.consumed_tokens, 4096);
++            assert_eq!(request.image_slot, None);
++            assert_eq!(
++                scheduler.pending_image_releases,
++                vec![(slot, trailing_fence)]
++            );
++            assert_eq!(scheduler.free_image_slot_count(), 0);
++
++            scheduler.cancel(handle).unwrap();
++            assert_eq!(
++                scheduler.pending_image_releases,
++                vec![(slot, trailing_fence)]
++            );
++            assert_eq!(scheduler.free_image_slot_count(), 0);
++            assert!(!scheduler.has_available_image_slot());
++            assert!(scheduler.resources_in_flight());
++
++            let trailing_ns = trailing.estimated_duration_ns();
++            scheduler
++                .advance_to(scheduler.now_ns + trailing_ns)
++                .unwrap();
++            let mut trailing_timing = ExecutionTiming::default();
++            trailing_timing.gpu_ns[0] = Some(trailing_ns);
++            trailing_timing.wall_ns = trailing_ns;
++            let generated = scheduler
++                .complete(trailing_fence, &trailing_records, trailing_timing)
++                .unwrap();
++            for token in generated {
++                scheduler
++                    .published_output(token.request, trailing_fence)
++                    .unwrap();
++            }
++            assert_eq!(scheduler.free_image_slot_count(), 1);
++            assert!(scheduler.has_available_image_slot());
++            assert!(scheduler.pending_image_releases.is_empty());
++            cancelled = true;
++            break;
++        }
++        let ns = first.estimated_duration_ns();
++        scheduler.advance_to(scheduler.now_ns + ns).unwrap();
++        let mut timing = ExecutionTiming::default();
++        timing.gpu_ns[0] = Some(ns);
++        timing.wall_ns = ns;
++        let generated = scheduler
++            .complete(first_fence, &first_records, timing)
++            .unwrap();
++        for token in generated {
++            scheduler
++                .published_output(token.request, first_fence)
++                .unwrap();
++        }
++    }
++    assert!(cancelled);
++}
++
++#[test]
++fn pending_image_release_keeps_resources_in_flight_until_fence() {
++    let mut scheduler = scheduler(64, 1);
++    assert!(!scheduler.resources_in_flight());
++    let slot = scheduler.free_image_slots.pop_first().unwrap();
++    scheduler.pending_image_releases.push((slot, Fence(2)));
++    assert!(
++        scheduler.resources_in_flight(),
++        "a pending image release must count as an in-flight resource"
++    );
++
++    scheduler.advance_retirement(Fence(1)).unwrap();
++    assert!(scheduler.resources_in_flight());
++    assert_eq!(scheduler.free_image_slot_count(), 0);
++
++    scheduler.advance_retirement(Fence(2)).unwrap();
++    assert!(!scheduler.resources_in_flight());
++    assert_eq!(scheduler.free_image_slot_count(), 1);
++    assert!(scheduler.has_available_image_slot());
++}
++
++#[test]
++fn multi_window_conditioned_prompt_retains_image_slot_until_final_window_features() {
++    let mut scheduler = scheduler(64, 1);
++    // Four images fill the first window; the final window holds two, so its
++    // conditioned end is the second image's span end, not the first's.
++    let images = inputs(6);
++    let handle = admit(&mut scheduler, &images);
++    let slot = scheduler.request(handle).unwrap().image_slot.unwrap();
++    let final_conditioned_end = images.last().unwrap().token_span.end;
++    let prompt_tokens = specification(&images).prompt.len();
++    let mut renewals = 0;
++    let mut released_before_prompt_end = false;
++    let mut handle = handle;
++    for _ in 0..200 {
++        let request = scheduler.request(handle).unwrap();
++        if request.phase == RequestPhase::Finishing {
++            break;
++        }
++        if request.conditioned_window_ready() {
++            assert_eq!(request.image_slot, Some(slot));
++            assert_eq!(scheduler.free_image_slot_count(), 0);
++            handle = scheduler.resume_conditioned_window(handle).unwrap();
++            renewals += 1;
++            continue;
++        }
++        step(&mut scheduler, handle);
++        let request = scheduler.request(handle).unwrap();
++        if (request.consumed_tokens as usize) < final_conditioned_end {
++            assert_eq!(
++                request.image_slot,
++                Some(slot),
++                "image slot must be retained until every conditioned window is consumed"
++            );
++            assert_eq!(scheduler.free_image_slot_count(), 0);
++        } else {
++            assert_eq!(request.image_slot, None);
++            assert_eq!(scheduler.free_image_slot_count(), 1);
++            if request.consumed_tokens as usize == final_conditioned_end {
++                assert_eq!(request.phase, RequestPhase::Prefill);
++                assert!(request.consumed_tokens < request.prompt_tokens as u64);
++                released_before_prompt_end = true;
++                break;
++            }
++        }
++    }
++    assert_eq!(renewals, 1);
++    assert!(released_before_prompt_end);
++    let request = scheduler.request(handle).unwrap();
++    assert_eq!(request.prompt_tokens, prompt_tokens);
++    assert_eq!(request.consumed_tokens as usize, final_conditioned_end);
++    assert_eq!(scheduler.free_image_slot_count(), 1);
++    scheduler.cancel(handle).unwrap();
++    assert_eq!(scheduler.free_image_slot_count(), 1);
++}
+diff --git a/helios/src/server/runtime.rs b/helios/src/server/runtime.rs
+index d60afeebbd009795346cf0e2c3480bc8b2d27c93..338f505cdf1e60a35e9bd0b4b76b63156199b10e 100644
+--- a/helios/src/server/runtime.rs
++++ b/helios/src/server/runtime.rs
+@@ -713,6 +713,9 @@ struct Incoming {
+     record: super::metrics::RequestRecord,
+     /// Consult the host prefix store at admission; cleared after a failed restore.
+     host_lookup: bool,
++    /// Snapshot-publication generation when the last admission attempt marked
++    /// conditioned images that need an image slot.
++    image_slot_required: Option<u64>,
+     /// Admitted once already, so the admission counter is not advanced again.
+     readmitted: bool,
+     prompt_score_end: usize,
+@@ -745,7 +748,7 @@ struct Incoming {
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum AdmissionBlock {
+     /// Waiting on scheduler GPU capacity; wakes when resource counts or completed fence advance.
+-    Capacity((crate::cache::Fence, usize, usize, usize, usize, usize)),
++    Capacity(CapacityResources),
+     /// Waiting on a host-store inbound restore slot; wakes only on `StoreEvent::Fetched`,
+     /// restore-wait deadline expiry, or pool-lookup completion.
+     StoreInbound,
+@@ -756,8 +759,19 @@ enum AdmissionBlock {
+     KvMigration,
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct CapacityResources {
++    completed: crate::cache::Fence,
++    free_pages: usize,
++    free_writable_pages: usize,
++    free_snapshots: usize,
++    free_slots: usize,
++    free_audio_slots: usize,
++    free_image_slots: usize,
++}
++
+ impl AdmissionBlock {
+-    fn is_blocked(self, resources: (crate::cache::Fence, usize, usize, usize, usize, usize)) -> bool {
++    fn is_blocked(self, resources: CapacityResources) -> bool {
+         match self {
+             Self::Capacity(saved) => saved == resources,
+             Self::StoreInbound | Self::GroupLeader(_) | Self::KvMigration => true,
+@@ -989,6 +1003,7 @@ impl Incoming {
+             })
+         {
+             self.pool_lookup_started = None;
++            self.image_slot_required = None;
+             if !self.is_group_follower() {
+                 self.blocked = None;
+             }
+@@ -2785,6 +2800,7 @@ impl ModelRuntime {
+                 timings: Default::default(),
+                 record: Default::default(),
+                 host_lookup,
++                image_slot_required: None,
+                 readmitted: false,
+                 blocked: None,
+                 pool_lookup: None,
+@@ -4917,14 +4933,15 @@ impl<'a> Worker<'a> {
+                 incoming.poll_restore_wait(now);
+             }
+             // Full scheduler stats would scan every cached checkpoint on each pass.
+-            let resources = (
+-                self.scheduler.completed(),
+-                self.scheduler.free_page_count(),
+-                self.scheduler.free_writable_page_count(),
+-                self.scheduler.free_snapshot_count(),
+-                self.scheduler.free_slot_count(),
+-                self.scheduler.free_audio_slot_count(),
+-            );
++            let resources = CapacityResources {
++                completed: self.scheduler.completed(),
++                free_pages: self.scheduler.free_page_count(),
++                free_writable_pages: self.scheduler.free_writable_page_count(),
++                free_snapshots: self.scheduler.free_snapshot_count(),
++                free_slots: self.scheduler.free_slot_count(),
++                free_audio_slots: self.scheduler.free_audio_slot_count(),
++                free_image_slots: self.scheduler.free_image_slot_count(),
++            };
+             let now = std::time::Instant::now();
+             let eligible = |incoming: &Incoming| {
+                 !incoming
+@@ -4970,6 +4987,16 @@ impl<'a> Worker<'a> {
+                 }
+                 continue;
+             }
++            if incoming.image_slot_required == Some(self.scheduler.snapshot_publications())
++                && !self.scheduler.has_available_image_slot()
++            {
++                incoming.blocked = Some(AdmissionBlock::Capacity(resources));
++                match parked {
++                    Some(parked) => self.parked.insert(position, (incoming, parked)),
++                    None => self.pending.insert(position, incoming),
++                }
++                continue;
++            }
+             let mut plan_refreshed = if let Some(store) =
+                 self.store.as_mut().filter(|store| store.pooled())
+             {
+@@ -5153,6 +5180,11 @@ impl<'a> Worker<'a> {
+                 .cloned()
+                 .collect();
+             let inputs = conditioned_inputs_from_images(&selected_images);
++            incoming.image_slot_required = if inputs.is_empty() {
++                None
++            } else {
++                Some(self.scheduler.snapshot_publications())
++            };
+             if let Err(error) = self.scheduler.set_conditioned_inputs(handle, &inputs) {
+                 self.scheduler.cancel(handle)?;
+                 if matches!(error, Error::Admission(AdmissionError::Capacity(_))) {
+@@ -6590,6 +6622,7 @@ impl<'a> Worker<'a> {
+         incoming.prompt.tokens = tokens;
+         incoming.prompt.max_new_tokens = remaining;
+         incoming.one_shot_mask = one_shot_mask;
++        incoming.image_slot_required = None;
+         incoming.readmitted = true;
+         // A request parked before committing any token has not started output
+         // yet, so its wait through the park and readmission is queue time.
+@@ -7031,6 +7064,7 @@ impl<'a> Worker<'a> {
+         let mut requeued = Vec::new();
+         let mut released = false;
+         let mut fetched = false;
++        let mut prefix_availability_changed = false;
+         for event in events {
+             match event {
+                 StoreEvent::Stored {
+@@ -7038,6 +7072,7 @@ impl<'a> Worker<'a> {
+                 } => {
+                     match &result {
+                         Ok(bytes) => {
++                            prefix_availability_changed = true;
+                             self.scheduler.mark_checkpoint_host_resident(
+                                 checkpoint,
+                                 Some(estimate_restore_ns(*bytes)),
+@@ -7069,13 +7104,17 @@ impl<'a> Worker<'a> {
+                     }
+                 }
+                 StoreEvent::Fetched { key, result } => {
+-                    self.row_restore_latency.finish(&key, result.is_ok());
+-                    requeued.extend(self.scheduler.finish_inbound(key, result.is_ok())?);
+-                    if let Ok(bytes) = result
+-                        && let Some(id) = self.scheduler.cache().ready_by_prefix(&key)
+-                    {
+-                        self.scheduler
+-                            .mark_checkpoint_host_resident(id, Some(estimate_restore_ns(bytes)));
++                    let ok = result.is_ok();
++                    self.row_restore_latency.finish(&key, ok);
++                    requeued.extend(self.scheduler.finish_inbound(key, ok)?);
++                    if let Ok(bytes) = result {
++                        prefix_availability_changed = true;
++                        if let Some(id) = self.scheduler.cache().ready_by_prefix(&key) {
++                            self.scheduler.mark_checkpoint_host_resident(
++                                id,
++                                Some(estimate_restore_ns(bytes)),
++                            );
++                        }
+                     }
+                     // A ticket without waiters can become an evictable checkpoint without
+                     // changing free counts. Its completion must still wake admissions.
+@@ -7128,6 +7167,15 @@ impl<'a> Worker<'a> {
+         for key in self.scheduler.take_reused() {
+             store.reused(key);
+         }
++        if prefix_availability_changed || fetched {
++            for incoming in self
++                .pending
++                .iter_mut()
++                .chain(self.parked.iter_mut().map(|(incoming, _)| incoming))
++            {
++                incoming.image_slot_required = None;
++            }
++        }
+         if released || fetched {
+             for incoming in self
+                 .pending
+@@ -7628,6 +7676,7 @@ impl<'a> Worker<'a> {
+         }
+         let active = self.clear_active_slot(slot).unwrap();
+         let mut incoming = active.incoming;
++        incoming.image_slot_required = None;
+         if let Some(grammar) = reclaimed_grammar {
+             incoming.prompt.grammar = Some(grammar);
+         }
+@@ -7729,14 +7778,15 @@ fn next_admission(
+     parked: &VecDeque<(Incoming, Parked<'_>)>,
+     pending: &VecDeque<Incoming>,
+ ) -> Option<crate::scheduler::NextAdmission> {
+-    let resources = (
+-        scheduler.completed(),
+-        scheduler.free_page_count(),
+-        scheduler.free_writable_page_count(),
+-        scheduler.free_snapshot_count(),
+-        scheduler.free_slot_count(),
+-        scheduler.free_audio_slot_count(),
+-    );
++    let resources = CapacityResources {
++        completed: scheduler.completed(),
++        free_pages: scheduler.free_page_count(),
++        free_writable_pages: scheduler.free_writable_page_count(),
++        free_snapshots: scheduler.free_snapshot_count(),
++        free_slots: scheduler.free_slot_count(),
++        free_audio_slots: scheduler.free_audio_slot_count(),
++        free_image_slots: scheduler.free_image_slot_count(),
++    };
+     parked
+         .iter()
+         .map(|(incoming, _)| incoming)
+@@ -8644,6 +8694,7 @@ mod tests {
+             timings: Default::default(),
+             record: Default::default(),
+             host_lookup: true,
++            image_slot_required: None,
+             readmitted: false,
+             prompt_score_end: 0,
+             prompt_scored: 0,
+diff --git a/helios/src/server/runtime/phase_tests.rs b/helios/src/server/runtime/phase_tests.rs
+index e584cc5539edf9e3fe8d1e4ab385dba044228e44..c1d34a5bbf7e3845a74765124610ae9d4bf40ae7 100644
+--- a/helios/src/server/runtime/phase_tests.rs
++++ b/helios/src/server/runtime/phase_tests.rs
+@@ -282,6 +282,7 @@ impl Fixture {
+                 timings: Default::default(),
+                 record: Default::default(),
+                 host_lookup: true,
++                image_slot_required: None,
+                 readmitted: false,
+                 prompt_score_end: 0,
+                 prompt_scored: 0,
+@@ -4131,14 +4132,15 @@ fn a_first_pool_lookup_starts_while_blocked_and_retries_when_selected() {
+     let (mut incoming, _generation) = fixture.incoming(vec![0; 70], 4);
+     incoming.prompt_score_end = 70;
+     let stats = worker.scheduler.stats();
+-    incoming.blocked = Some(AdmissionBlock::Capacity((
+-        worker.scheduler.completed(),
+-        stats.free_pages,
+-        worker.scheduler.free_writable_page_count(),
+-        stats.free_snapshots,
+-        stats.free_slots,
+-        worker.scheduler.free_audio_slot_count(),
+-    )));
++    incoming.blocked = Some(AdmissionBlock::Capacity(CapacityResources {
++        completed: worker.scheduler.completed(),
++        free_pages: stats.free_pages,
++        free_writable_pages: worker.scheduler.free_writable_page_count(),
++        free_snapshots: stats.free_snapshots,
++        free_slots: stats.free_slots,
++        free_audio_slots: worker.scheduler.free_audio_slot_count(),
++        free_image_slots: worker.scheduler.free_image_slot_count(),
++    }));
+     worker.enqueue(vec![incoming]);
+     assert!(fake_store(&mut worker).begun.is_empty());
+     worker.pending[0].prompt_scored = 70;
+@@ -4350,14 +4352,15 @@ fn late_pool_replies_retry_all_capacity_blocked_requests() {
+     let _ = worker.admit().unwrap();
+     assert_eq!(worker.pending.len(), 3);
+     let stats = worker.scheduler.stats();
+-    let resources = (
+-        worker.scheduler.completed(),
+-        stats.free_pages,
+-        worker.scheduler.free_writable_page_count(),
+-        stats.free_snapshots,
+-        stats.free_slots,
+-        worker.scheduler.free_audio_slot_count(),
+-    );
++    let resources = CapacityResources {
++        completed: worker.scheduler.completed(),
++        free_pages: stats.free_pages,
++        free_writable_pages: worker.scheduler.free_writable_page_count(),
++        free_snapshots: stats.free_snapshots,
++        free_slots: stats.free_slots,
++        free_audio_slots: worker.scheduler.free_audio_slot_count(),
++        free_image_slots: worker.scheduler.free_image_slot_count(),
++    };
+     for incoming in &worker.pending {
+         assert_eq!(incoming.blocked, Some(AdmissionBlock::Capacity(resources)));
+         incoming
+@@ -22728,3 +22731,277 @@ fn gpu_only_policy_skips_host_offload_and_evict_prefix_branch_reaps_cancelled_re
+     assert_eq!(report.remaining_checkpoints, 1);
+     assert_eq!(worker.scheduler.stats().cached_checkpoints, 1);
+ }
++
++#[test]
++fn capacity_block_wakes_when_only_image_slot_availability_changes() {
++    let fixture = image_slot_fixture();
++    let (_sender, receiver) = mpsc::channel();
++    let mut worker = fixture.worker(receiver);
++    let (mut incoming, _generation) = image_request(&fixture, vec![0; 70]);
++    assert_eq!(worker.scheduler.free_image_slot_count(), 1);
++    let saved_resources = CapacityResources {
++        completed: worker.scheduler.completed(),
++        free_pages: worker.scheduler.free_page_count(),
++        free_writable_pages: worker.scheduler.free_writable_page_count(),
++        free_snapshots: worker.scheduler.free_snapshot_count(),
++        free_slots: worker.scheduler.free_slot_count(),
++        free_audio_slots: worker.scheduler.free_audio_slot_count(),
++        free_image_slots: worker.scheduler.free_image_slot_count() - 1,
++    };
++    incoming.blocked = Some(AdmissionBlock::Capacity(saved_resources));
++    worker.enqueue(vec![incoming]);
++    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
++    assert_eq!(worker.active.iter().flatten().count(), 1);
++    assert!(worker.pending.is_empty());
++}
++
++#[test]
++fn image_slot_pressure_does_not_repeat_host_store_lookups() {
++    let fixture = image_slot_fixture();
++    let (_sender, receiver) = mpsc::channel();
++    let mut worker = fixture.worker(receiver);
++    let (first, first_generation) = image_request(&fixture, vec![0; 30]);
++    worker.enqueue(vec![first]);
++    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
++    assert_eq!(worker.active.iter().flatten().count(), 1);
++    assert!(!worker.scheduler.has_available_image_slot());
++
++    worker.attach_store(Some(Box::new(FakeStore::new(None))));
++    let (waiting, waiting_generation) = image_request(&fixture, vec![0; 30]);
++    worker.enqueue(vec![waiting]);
++    let _ = worker.admit().unwrap();
++    assert_eq!(worker.pending.len(), 1);
++    assert_eq!(worker.active.iter().flatten().count(), 1);
++    let lookups_after_first = fake_store(&mut worker).lookup_calls;
++    assert!(lookups_after_first > 0);
++    let host_lookups_after_first = worker.scheduler.stats().host_lookups;
++    let cache_lookups_after_first = worker.scheduler.stats().cache_lookups;
++    assert!(host_lookups_after_first > 0);
++    assert!(cache_lookups_after_first > 0);
++
++    advance(&mut worker, GraphKind::Init, 1, None);
++    assert!(!worker.scheduler.has_available_image_slot());
++    let _ = worker.admit().unwrap();
++    assert_eq!(worker.pending.len(), 1);
++    assert_eq!(worker.active.iter().flatten().count(), 1);
++    assert_eq!(fake_store(&mut worker).lookup_calls, lookups_after_first);
++    assert_eq!(
++        worker.scheduler.stats().host_lookups,
++        host_lookups_after_first
++    );
++    assert_eq!(
++        worker.scheduler.stats().cache_lookups,
++        cache_lookups_after_first
++    );
++
++    first_generation.cancelled.store(true, Ordering::Release);
++    let _ = worker.admit().unwrap();
++    assert!(worker.pending.is_empty());
++    assert_eq!(worker.active.iter().flatten().count(), 1);
++    assert_eq!(
++        fake_store(&mut worker).lookup_calls,
++        lookups_after_first + 1
++    );
++    assert_eq!(
++        worker.scheduler.stats().host_lookups,
++        host_lookups_after_first + 1
++    );
++    assert_eq!(
++        worker.scheduler.stats().cache_lookups,
++        cache_lookups_after_first + 1
++    );
++    assert!(!worker.scheduler.has_available_image_slot());
++    drop(waiting_generation);
++}
++
++fn image_slot_fixture() -> Fixture {
++    let mut fixture = Fixture::new();
++    fixture.config.contract.vision = crate::model::VisionCapabilities {
++        feature_slots: 1,
++        features_per_request: 64,
++        max_images: 1,
++        patches_per_feature: 4,
++        patch_capacities: vec![256],
++        patch_features: 0,
++    };
++    fixture.config.contract.frontend =
++        serde_json::from_str::<crate::model::contract::PreparedContract>(include_str!(
++            "../../../tests/support/contracts/qwen38.json"
++        ))
++        .unwrap()
++        .frontend;
++    fixture
++}
++
++fn image_request(fixture: &Fixture, tokens: Vec<u32>) -> (Incoming, Generation) {
++    let (mut incoming, generation) = fixture.incoming(tokens, 2);
++    incoming.prompt.conditioned_inputs = vec![described_image(10..26, 0..16)];
++    (incoming, generation)
++}
++
++fn full_prompt_hit(fixture: &Fixture, tokens: &[u32]) -> flare_selene::HostHit {
++    let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
++    history.append(tokens, &[]).unwrap();
++    host_hit(&history, tokens.len() as u64)
++}
++
++#[test]
++fn queued_vision_request_readmits_when_checkpoint_publications_change() {
++    let fixture = image_slot_fixture();
++    let (_sender, receiver) = mpsc::channel();
++    let mut worker = fixture.worker(receiver);
++    let (first, _first_generation) = image_request(&fixture, vec![7; 70]);
++    worker.enqueue(vec![first]);
++    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
++    let first_handle = worker.active[0].as_ref().unwrap().request;
++    assert!(!worker.scheduler.has_available_image_slot());
++
++    worker.attach_store(Some(Box::new(FakeStore::new(None))));
++    let (waiting, _waiting_generation) = image_request(&fixture, vec![0; 70]);
++    worker.enqueue(vec![waiting]);
++    let _ = worker.admit().unwrap();
++    assert_eq!(worker.pending.len(), 1);
++    let publications = worker.scheduler.snapshot_publications();
++    assert_eq!(worker.pending[0].image_slot_required, Some(publications));
++    assert!(matches!(
++        worker.pending[0].blocked,
++        Some(AdmissionBlock::Capacity(_))
++    ));
++
++    advance(&mut worker, GraphKind::Init, 1, None);
++    assert!(!worker.scheduler.has_available_image_slot());
++    let lookups_before = fake_store(&mut worker).lookup_calls;
++    let _ = worker.admit().unwrap();
++    assert_eq!(worker.pending.len(), 1);
++    assert_eq!(fake_store(&mut worker).lookup_calls, lookups_before);
++    assert_eq!(worker.pending[0].image_slot_required, Some(publications));
++
++    unpinned_checkpoint(&mut worker, 0, 70);
++    assert_eq!(worker.scheduler.snapshot_publications(), publications + 1);
++    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
++    assert!(worker.pending.is_empty());
++    assert_eq!(worker.active.iter().flatten().count(), 2);
++    assert!(!worker.scheduler.has_available_image_slot());
++    assert_eq!(fake_store(&mut worker).lookup_calls, lookups_before);
++    let waiting_handle = worker
++        .active
++        .iter()
++        .flatten()
++        .map(|active| active.request)
++        .find(|handle| *handle != first_handle)
++        .unwrap();
++    let waiting_live = worker.scheduler.request(waiting_handle).unwrap();
++    assert_eq!(waiting_live.phase, RequestPhase::Restore);
++    assert_eq!(waiting_live.consumed_tokens, 70);
++    assert_eq!(waiting_live.reused_prompt_tokens(), 70);
++}
++
++#[test]
++fn queued_vision_request_readmits_when_its_pool_lookup_resolves() {
++    use flare_selene::pool::{Answer, LookupState};
++    use std::time::{Duration, Instant};
++
++    let fixture = image_slot_fixture();
++    let (_sender, receiver) = mpsc::channel();
++    let mut worker = fixture.worker(receiver);
++    let (first, _first_generation) = image_request(&fixture, vec![7; 70]);
++    worker.enqueue(vec![first]);
++    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
++    let first_handle = worker.active[0].as_ref().unwrap().request;
++
++    let mut store = FakeStore::new(None);
++    store.pooled = true;
++    store.pending_tickets = true;
++    worker.attach_store(Some(Box::new(store)));
++    let (waiting, _waiting_generation) = image_request(&fixture, vec![0; 70]);
++    worker.enqueue(vec![waiting]);
++    worker.pending[0].pool_lookup_started = Some(Instant::now() - Duration::from_secs(1));
++    let _ = worker.admit().unwrap();
++    assert_eq!(worker.pending.len(), 1);
++    let publications = worker.scheduler.snapshot_publications();
++    assert_eq!(worker.pending[0].image_slot_required, Some(publications));
++    assert!(matches!(
++        worker.pending[0].blocked,
++        Some(AdmissionBlock::Capacity(_))
++    ));
++    assert!(matches!(
++        worker.pending[0].pool_lookup.as_ref().unwrap().state(),
++        LookupState::Pending
++    ));
++
++    fake_store(&mut worker).pool_hit = Some(full_prompt_hit(&fixture, &[0; 70]));
++    worker.pending[0]
++        .pool_lookup
++        .as_ref()
++        .unwrap()
++        .set_state(LookupState::Ready(Arc::new(Answer { candidates: vec![] })));
++    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
++    assert_eq!(worker.scheduler.snapshot_publications(), publications);
++    assert!(worker.pending.is_empty());
++    assert_eq!(worker.active.iter().flatten().count(), 2);
++    assert!(!worker.scheduler.has_available_image_slot());
++    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
++    let waiting_handle = worker
++        .active
++        .iter()
++        .flatten()
++        .map(|active| active.request)
++        .find(|handle| *handle != first_handle)
++        .unwrap();
++    let waiting_live = worker.scheduler.request(waiting_handle).unwrap();
++    assert_eq!(waiting_live.phase, RequestPhase::Inbound);
++    assert_eq!(waiting_live.consumed_tokens, 70);
++    assert_eq!(waiting_live.reused_prompt_tokens(), 70);
++}
++
++#[test]
++fn queued_vision_request_readmits_after_a_successful_store_completion() {
++    let fixture = image_slot_fixture();
++    let (_sender, receiver) = mpsc::channel();
++    let mut worker = fixture.worker(receiver);
++    let stored_checkpoint = unpinned_checkpoint(&mut worker, 9, 70);
++    worker.scheduler.pin_checkpoint(stored_checkpoint).unwrap();
++    let publications = worker.scheduler.snapshot_publications();
++
++    let (first, _first_generation) = image_request(&fixture, vec![7; 70]);
++    worker.enqueue(vec![first]);
++    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
++    let first_handle = worker.active[0].as_ref().unwrap().request;
++
++    worker.attach_store(Some(Box::new(FakeStore::new(None))));
++    let (waiting, _waiting_generation) = image_request(&fixture, vec![0; 70]);
++    worker.enqueue(vec![waiting]);
++    let _ = worker.admit().unwrap();
++    assert_eq!(worker.pending.len(), 1);
++    assert_eq!(worker.scheduler.snapshot_publications(), publications);
++    assert_eq!(worker.pending[0].image_slot_required, Some(publications));
++    assert!(matches!(
++        worker.pending[0].blocked,
++        Some(AdmissionBlock::Capacity(_))
++    ));
++
++    fake_store(&mut worker).hit = Some(full_prompt_hit(&fixture, &[0; 70]));
++    complete_store(&mut worker, stored_checkpoint, true);
++    worker.service_store().unwrap();
++    assert_eq!(worker.scheduler.snapshot_publications(), publications);
++    assert_eq!(worker.pending.len(), 1);
++    assert!(worker.pending[0].blocked.is_none());
++    assert!(worker.pending[0].image_slot_required.is_none());
++
++    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
++    assert_eq!(worker.scheduler.snapshot_publications(), publications);
++    assert!(worker.pending.is_empty());
++    assert_eq!(worker.active.iter().flatten().count(), 2);
++    assert!(!worker.scheduler.has_available_image_slot());
++    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
++    let waiting_handle = worker
++        .active
++        .iter()
++        .flatten()
++        .map(|active| active.request)
++        .find(|handle| *handle != first_handle)
++        .unwrap();
++    let waiting_live = worker.scheduler.request(waiting_handle).unwrap();
++    assert_eq!(waiting_live.phase, RequestPhase::Inbound);
++    assert_eq!(waiting_live.consumed_tokens, 70);
++}
+diff --git a/verification/helios-lifecycle/README.md b/verification/helios-lifecycle/README.md
+index f0ffcb133d46ed5378dc78eb82ccab43a8548eda..c2ec53cedb81e6bfbd42e4d64213ab79106c99d8 100644
+--- a/verification/helios-lifecycle/README.md
++++ b/verification/helios-lifecycle/README.md
+@@ -395,7 +395,7 @@ in `helios/src/cache.rs`, replacing `retain_snapshot`'s atomic `immediate = true
+ quote with an `immediate = false` eviction loop, or bypassing the `deferred_prefill`
+ guard fails this suite.
+ 
+-In an idle worktree, add `--mutations` to verify deliberate model and Rust guard faults (retirement fencing, generation checks, unconfirmed drain, rank readiness/completion/commit ordering, `DispatchRing` `drain`-before-`decision`/`peer_exited`, protected-token budget & atomic `retain_snapshot` quote, `deferred_prefill` guard, seven packed-prefill guards covering image-lane rejection / aggregate token cap / non-terminal classification / sequential `SnapshotQuotePool` / cumulative `wait_snapshots` Anchor wait / simulated victim eviction / aliased backing pages, inherited cache fences, offload aggregation, speculative pending bounds, full-lane page reservation, proactive demotion exhaustion, and response producer/reader permit ownership). The runner mutates Rust source, requires behavioral failure, restores source, and reruns the clean conformance suite.
++In an idle worktree, add `--mutations` to verify deliberate model and Rust guard faults (retirement fencing, generation checks, unconfirmed drain, rank readiness/completion/commit ordering, `DispatchRing` `drain`-before-`decision`/`peer_exited`, protected-token budget & atomic `retain_snapshot` quote, `deferred_prefill` guard, seven packed-prefill guards covering image-lane rejection / aggregate token cap / non-terminal classification / sequential `SnapshotQuotePool` / cumulative `wait_snapshots` Anchor wait / simulated victim eviction / aliased backing pages, inherited cache fences, offload aggregation, speculative pending bounds, full-lane page reservation, vision image-slot release (last-use fence, in-flight accounting, conditioned end, and final conditioned window), proactive demotion exhaustion, and response producer/reader permit ownership). The runner mutates Rust source, requires behavioral failure, restores source, and reruns the clean conformance suite.
+ 
+ ## TLA+ models and Rust conformance
+ 
+diff --git a/verification/helios-lifecycle/check.py b/verification/helios-lifecycle/check.py
+index 2d7eae2e3a888fac439cc454e6dea8ecf1e3ebc7..b67f5d92fee554540220e0a1311c29c9d759057a 100644
+--- a/verification/helios-lifecycle/check.py
++++ b/verification/helios-lifecycle/check.py
+@@ -1605,6 +1605,61 @@ def main():
+                      "assign_audio_input must enforce its once-only guard"),
+                 ],
+             )
++            check_mutations(
++                cargo,
++                ROOT / "helios/src/scheduler.rs",
++                "scheduler::vision_window_tests::image_slot_release_waits_for_the_last_committed_fence",
++                [
++                    ("image slot release ignores completed fence",
++                     "            if through <= fence {\n"
++                     "                self.free_image_slots.insert(slot);",
++                     "            if true {\n"
++                     "                self.free_image_slots.insert(slot);",
++                     "image slot must stay unavailable until its last-use fence completes"),
++                    ("image slot release drops last-use fence",
++                     "        self.image_slot.take().map(|slot| (slot, self.last_use))",
++                     "        self.image_slot.take().map(|slot| (slot, Fence(0)))",
++                     "image slot must stay unavailable until its last-use fence completes"),
++                ],
++            )
++            check_mutations(
++                cargo,
++                ROOT / "helios/src/scheduler.rs",
++                "scheduler::vision_window_tests::pending_image_release_keeps_resources_in_flight_until_fence",
++                [
++                    ("pending image release omitted from in-flight resources",
++                     "            || !self.pending_image_releases.is_empty()\n",
++                     "",
++                     "a pending image release must count as an in-flight resource"),
++                ],
++            )
++            check_mutations(
++                cargo,
++                ROOT / "helios/src/scheduler.rs",
++                "scheduler::vision_window_tests::final_conditioned_feature_consumption_releases_image_slot_before_prompt_end",
++                [
++                    ("image slot release ignores conditioned end",
++                     "                .is_some_and(|window| self.consumed_tokens >= window.conditioned_end as u64)",
++                     "                .is_some()",
++                     "image slot must be retained until the conditioned span is consumed"),
++                ],
++            )
++            check_mutations(
++                cargo,
++                ROOT / "helios/src/scheduler.rs",
++                "scheduler::vision_window_tests::multi_window_conditioned_prompt_retains_image_slot_until_final_window_features",
++                [
++                    ("image slot released before final conditioned window",
++                     "            && self.conditioned_windows.len() == 1\n"
++                     "            && self.vision_patches.is_empty()",
++                     "            && self.vision_patches.is_empty()",
++                     "image slot must be retained until every conditioned window is consumed"),
++                    ("conditioned end covers only the first image of a window",
++                     "            window.2 = window.2.max(input.token_span.end);\n",
++                     "",
++                     "image slot must be retained until every conditioned window is consumed"),
++                ],
++            )
+             check_mutations(
+                 cargo,
+                 ROOT / "helios/src/scheduler/policy.rs",

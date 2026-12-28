@@ -1,0 +1,83 @@
+{
+  "schema": 1,
+  "name": "muse-glimmer-1.5",
+  "title": "Muse Glimmer 1.5",
+  "recipe_family": "muse_glimmer",
+  "latest": "0.7.11",
+  "releases": {
+    "0.7.11": {
+      "engine": "bf94837e48acaba844eea1718be6f32c2115d4c2",
+      "recipes": "92d9f7f3f32347698bef4111c2bcd6d4d7fba1f9"
+    }
+  },
+  "sources": {
+    "engine": "NVIDIA/hyperflare-inference",
+    "recipes": "local-inference-lab/hyperflare-recipes"
+  },
+  "exporter_python": "cpython-3.12.16-linux-aarch64-gnu",
+  "tools_dir": "work/tools",
+  "max_parallel": 4,
+  "default_context": 1048576,
+  "runtime": {
+    "label": "vision",
+    "patches": [
+      "patches/hyperflare-vision-embeddings.patch",
+      "patches/hyperflare-multi-vision.patch",
+      "patches/hyperflare-retention.patch",
+      "patches/hyperflare-pr1266-shared-snapshot-pages.patch",
+      "patches/hyperflare-pr1288-speculative-occupancy-costs.patch",
+      "patches/hyperflare-pr1320-vision-slot-release.patch",
+      "patches/hyperflare-pr1270-divergence-checkpoints.patch",
+      "patches/hyperflare-pr1377-host-page-size.patch",
+      "patches/hyperflare-pr1352-chunk-end-checkpoints.patch"
+    ],
+    "required_flags": [
+      "--vision-attachment-cache-entries"
+    ],
+    "build_note": "with attachment vision cache, turn retention, scheduler fixes and the 64 KiB-page host mapping fix. This can take a while."
+  },
+  "exporter": {
+    "lock": "requirements/uv.lock",
+    "engine_patches": [
+      "patches/hyperflare-prepare-deps.patch",
+      "patches/hyperflare-no-gpu-kv-codec.patch",
+      "patches/hyperflare-forward-cache-python.patch"
+    ],
+    "variants": {
+      "glimmer": []
+    },
+    "import_check": [
+      "flare_heliopause",
+      "hyperflare_recipes",
+      "ignition",
+      "huggingface_hub"
+    ]
+  },
+  "lab": {
+    "runtime": {
+      "pr1416": [
+        "patches/hyperflare-pr1416-speculative-batch-recheck.patch"
+      ],
+      "prefix-coalesce": [
+        "patches/hyperflare-prefix-coalesce.patch"
+      ]
+    }
+  },
+  "inputs": {
+    "patches/hyperflare-prepare-deps.patch": "9bdfbf21e5b88854f6fbfea3e6a803066ac3ae1a3e350bb21424afd8562fe78b",
+    "patches/hyperflare-no-gpu-kv-codec.patch": "31590dd0a40253cc498c16c0dfcf49b5fea5b23f805b5e0fc80327aa09b1de23",
+    "patches/hyperflare-forward-cache-python.patch": "3c66f5af7046faacd6ea00870d762679918fd028aa4a64a487614684d0165481",
+    "requirements/uv.lock": "b3e8575f056b2b3951c14203ad8b51e75bbe7734a9e421a0ad77fd27ff30dde8",
+    "patches/hyperflare-vision-embeddings.patch": "6894dda14c860f18413fc06198c987f67a3a2e4a87c26bad4bc9d798efd3ddbf",
+    "patches/hyperflare-multi-vision.patch": "316ac9cceb8938fde7350f73c991688d688dd0fe70dfdb3a5d59a2e345ee6bf2",
+    "patches/hyperflare-retention.patch": "4c7df78f6cb6cc300ea32df2201ffa631e2c7f79df22b85fea1167872ba73219",
+    "patches/hyperflare-pr1266-shared-snapshot-pages.patch": "db2e5b61bf0b9ae7e974ec45845912c744f46f4d961954802822e052cd2ca918",
+    "patches/hyperflare-pr1288-speculative-occupancy-costs.patch": "1a8d3533ea6b5164c2d651deecab72913ac173f09d56f7ebc8c009770c7a8546",
+    "patches/hyperflare-pr1320-vision-slot-release.patch": "0089122fe43535da0f21bfa2970829a399e0f67a82475fbc7200d5b80c239a53",
+    "patches/hyperflare-pr1270-divergence-checkpoints.patch": "c1fbe232aa8c9d9624015b68512e53bdddcc37bb0bd67e00e454024970228955",
+    "patches/hyperflare-pr1377-host-page-size.patch": "314d481aeaf79626025bf7cbcb18bda46c0f0f50dc3f6e4566bcf1045c023db0",
+    "patches/hyperflare-pr1352-chunk-end-checkpoints.patch": "ed844f071eec14c165b05a46d770f8c602f13a902f7a1f4e44b12aea474d3c41",
+    "patches/hyperflare-pr1416-speculative-batch-recheck.patch": "851be03f072f7532bf24b3c52a65786cceed67fcff23ac9c0a5647f2806e284b",
+    "patches/hyperflare-prefix-coalesce.patch": "e1f095cf598b8974fae1085798c1969bcd5fbedf5ea1a0fa0ec6b88ef7a89a3f"
+  }
+}

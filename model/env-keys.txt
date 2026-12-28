@@ -1,0 +1,4 @@
+# Additional Muse Glimmer .env keys, one uppercase name per line.
+# Serving (model/launch.py hooks).
+PREFIX_CACHE_MEMORY_GIB
+PREFIX_CACHE_WORK_PERCENT
