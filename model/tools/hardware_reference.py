@@ -296,7 +296,7 @@ def first_token(snapshot, token, device, tape, padded_tape, stable_tape, runtime
     import json
     import torch
     from b12x.preparation import PreparationSession, autotune_effort
-    from hyperflare_recipes.reference.muse_spark import CheckpointReader
+    from glimmer_reference import GlimmerReader
     from hyperflare_recipes.reference.qwen38_quant import decode_nvfp4, read_nvfp4_projection
     from ignition.preparation.checkpoint import inspect_indexed_checkpoint
     from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
@@ -309,7 +309,7 @@ def first_token(snapshot, token, device, tape, padded_tape, stable_tape, runtime
 
     start = perf_counter()
     study = CenteredNormStudy(padded_rows=_PREFILL_ROWS)
-    reader = CheckpointReader(inspect_indexed_checkpoint(snapshot), device)
+    reader = GlimmerReader(inspect_indexed_checkpoint(snapshot), device)
     cfg = MuseGlimmerConfig.from_dict(json.loads((snapshot / 'config.json').read_text())).text_config
     cfg._attn_implementation = 'eager'
     prefix = 'model.language_model'

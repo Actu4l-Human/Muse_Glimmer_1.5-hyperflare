@@ -74,12 +74,12 @@ def reference(snapshot, tokens, positions, device, *, trace=None):
         MuseGlimmerRMSNorm, MuseGlimmerTextDecoderLayer, MuseGlimmerTextRotaryEmbedding,
     )
     from ignition.preparation.checkpoint import inspect_indexed_checkpoint
-    from hyperflare_recipes.reference.muse_spark import CheckpointReader
+    from glimmer_reference import GlimmerReader
     from hyperflare_recipes.reference.qwen38_quant import (
         decode_nvfp4, nvfp4_linear_reference, read_nvfp4_projection, Nvfp4Projection,
     )
 
-    reader = CheckpointReader(inspect_indexed_checkpoint(snapshot), device)
+    reader = GlimmerReader(inspect_indexed_checkpoint(snapshot), device)
     cfg = MuseGlimmerConfig.from_dict(json.loads((snapshot / 'config.json').read_text())).text_config
     cfg._attn_implementation = 'eager'
     prefix = 'model.language_model'

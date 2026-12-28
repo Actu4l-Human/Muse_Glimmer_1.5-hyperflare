@@ -173,12 +173,12 @@ def _score(first, second):
 def _same_input(snapshot, records, device):
     """Hold each actual runtime BF16 source fixed; read checkpoint weights independently."""
     import torch
-    from hyperflare_recipes.reference.muse_spark import CheckpointReader
+    from glimmer_reference import GlimmerReader
     from hyperflare_recipes.reference.qwen38_quant import Nvfp4Projection, nvfp4_linear_reference, read_nvfp4_projection
     from ignition.preparation.checkpoint import inspect_indexed_checkpoint
     from w4a16_reference import projection
 
-    reader = CheckpointReader(inspect_indexed_checkpoint(snapshot), device)
+    reader = GlimmerReader(inspect_indexed_checkpoint(snapshot), device)
     packing, projections = [], []
     for record in records:
         values = record.source.to(device)
