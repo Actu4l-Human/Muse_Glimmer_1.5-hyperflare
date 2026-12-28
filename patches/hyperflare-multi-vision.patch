@@ -1,0 +1,627 @@
+diff --git a/flare-cli/src/cli.rs b/flare-cli/src/cli.rs
+index 6de3227315d2ae8f3264978d7d86cac84b6464a3..19a0ff8666c94a65a31a5635ce3a68065dbf1552 100644
+--- a/flare-cli/src/cli.rs
++++ b/flare-cli/src/cli.rs
+@@ -1543,9 +1543,9 @@ pub struct CoreOptions {
+         value_parser = PossibleValuesParser::new(["1", "2", "4", "8"]).map(|value| value.parse::<usize>().unwrap()))]
+     pub embedding_table_workers: Option<usize>,
+ 
+-    /// Reuse GPU vision embeddings for explicitly salted single-image requests (0 disables).
++    /// Reuse GPU vision embeddings for explicitly salted attachments (0 disables).
+     /// Positive counts must match those used to export the single-rank Qwen4 core.
+-    #[arg(long, value_name = "N", default_value_t = 0,
++    #[arg(long = "vision-attachment-cache-entries", value_name = "N", default_value_t = 0,
+         value_parser = clap::value_parser!(u8).range(0..=32), help_heading = "Serving options")]
+     pub vision_embedding_cache_entries: u8,
+ 
+@@ -1795,7 +1795,7 @@ impl ServingOptions {
+             options.extend(["--max-concurrency".into(), n.to_string()]);
+         }
+         if self.vision_embedding_cache_entries != 0 {
+-            options.push(format!("--vision-embedding-cache-entries={}", self.vision_embedding_cache_entries));
++            options.push(format!("--vision-attachment-cache-entries={}", self.vision_embedding_cache_entries));
+         }
+         if let Some(n) = self.mtp_draft_tokens {
+             options.extend(["--mtp-draft-tokens".into(), n.to_string()]);
+@@ -2356,10 +2356,11 @@ mod tests {
+ 
+     #[test]
+     fn vision_embedding_cache_run_option_is_bounded_and_forwarded() {
+-        let args = run(&["flare", "run", "model.safetensors", "--vision-embedding-cache-entries", "4"]);
++        let args = run(&["flare", "run", "model.safetensors", "--vision-attachment-cache-entries", "4"]);
+         assert_eq!(args.load_options().vision_embedding_cache_entries, 4);
+-        assert!(args.rank_options().contains(&"--vision-embedding-cache-entries=4".to_owned()));
+-        assert!(Cli::try_parse_from(["flare", "run", "model.safetensors", "--vision-embedding-cache-entries=33"]).is_err());
++        assert!(args.rank_options().contains(&"--vision-attachment-cache-entries=4".to_owned()));
++        assert!(Cli::try_parse_from(["flare", "run", "model.safetensors", "--vision-attachment-cache-entries=33"]).is_err());
++        assert!(Cli::try_parse_from(["flare", "run", "model.safetensors", "--vision-embedding-cache-entries=4"]).is_err());
+     }
+ 
+     #[test]
+diff --git a/helios/src/model/catalog.rs b/helios/src/model/catalog.rs
+index e859f841491e9edb7b7c99f2e6e05d57d0d644d0..26940193c50823b9bbce018e3e5ee53873144fe9 100644
+--- a/helios/src/model/catalog.rs
++++ b/helios/src/model/catalog.rs
+@@ -445,7 +445,7 @@ pub(crate) fn vision_embedding_replay(
+         || graph.grammar_delivery || !graph.output_bindings.is_empty() || !graph.tuned_bindings.is_empty()
+         || !(1..=VISION_EMBEDDING_MAX_ENTRIES).contains(&entries)
+         || rows.dtype != Dtype::Bfloat16 || rows.shape != [entries, VISION_EMBEDDING_CAPACITY, VISION_EMBEDDING_WIDTH]
+-        || row.dtype != Dtype::Int32 || row.shape != [1]
++        || row.dtype != Dtype::Int32 || row.shape != [3]
+     {
+         return Err("invalid Qwen4 vision embedding replay geometry".into());
+     }
+diff --git a/helios/src/model/packing.rs b/helios/src/model/packing.rs
+index b0fd32f202dc887e5ebee28d4e44bb972bae4fb4..95f1c11ee3f0bdfff8b78a9f4b908c897b7ecaab 100644
+--- a/helios/src/model/packing.rs
++++ b/helios/src/model/packing.rs
+@@ -539,12 +539,13 @@ impl Inputs {
+         handle: crate::scheduler::RequestHandle,
+         image_slot: usize,
+         patches: usize,
++        destination_feature_offset: usize,
+     ) -> Result<()> {
+         self.pack_media_encoder_inputs(graph, handle, |staging, input| {
+             let value = match input.binding.source {
+                 ValueSource::ImageFeatureSlot => image_slot,
+                 ValueSource::ImageTensor if input.binding.tensor == "vision_num_patches" => patches,
+-                ValueSource::ImageTensor if input.binding.tensor == "vision_feature_offset" => 0,
++                ValueSource::ImageTensor if input.binding.tensor == "vision_feature_offset" => destination_feature_offset,
+                 _ => return Err("invalid image embedding replay value source".into()),
+             };
+             write_integers(staging, input, 0, &[value as i64])
+diff --git a/helios/src/scheduler.rs b/helios/src/scheduler.rs
+index 366b4a8db74a2a4329aba46fad7f1b942186cbd6..14f15c2e2f158532cce14d5e9da951e69fe2b782 100644
+--- a/helios/src/scheduler.rs
++++ b/helios/src/scheduler.rs
+@@ -3745,6 +3745,23 @@ impl RequestScheduler {
+         Ok(())
+     }
+ 
++    // The window and individual feature ranges stay intact. Only the two
++    // pending launches become one, so completion advances past both segments.
++    #[cfg(feature = "server")]
++    pub(crate) fn pack_vision_pair(&mut self, handle: RequestHandle, a: usize, b: usize) -> Result<()> {
++        let total = a.checked_add(b).ok_or("vision pair patch overflow")?;
++        let maximum = self.capabilities.vision.patch_capacities.last().copied().unwrap_or(0);
++        let request = self.request_mut(handle)?;
++        if total > maximum || a == 0 || b == 0 || request.conditioned_inputs_ready
++            || request.vision_patches.front() != Some(&a) || request.vision_patches.get(1) != Some(&b)
++        {
++            return Err("vision pair does not match the pending window".into());
++        }
++        request.vision_patches.pop_front();
++        request.vision_patches[0] = total;
++        Ok(())
++    }
++
+     /// Maps immutable prompt feature indices into the compact execution arena.
+     #[cfg(test)]
+     pub(crate) fn set_conditioned_features(
+diff --git a/helios/src/server/metrics.rs b/helios/src/server/metrics.rs
+index 5e8e160c5951d7da794077f00f38d2cf50adca92..76da3b6760238546cea5fd658561f0b1a19a0f32 100644
+--- a/helios/src/server/metrics.rs
++++ b/helios/src/server/metrics.rs
+@@ -553,6 +553,8 @@ pub(super) struct Metrics {
+     pub(super) vision_embedding_hits: AtomicU64,
+     pub(super) vision_embedding_misses: AtomicU64,
+     pub(super) vision_embedding_evictions: AtomicU64,
++    pub(super) vision_encodes: AtomicU64,
++    pub(super) vision_pairs: AtomicU64,
+     cache_lookup_tokens: AtomicU64,
+     cache_misses: AtomicU64,
+     reused_tokens: AtomicU64,
+@@ -1729,9 +1731,19 @@ impl Metrics {
+             ),
+             (
+                 "vision_embedding_cache_misses_total",
+-                "Eligible salted vision submissions that ran the GPU encoder.",
++                "Eligible salted attachments that ran the GPU encoder.",
+                 &self.vision_embedding_misses,
+             ),
++            (
++                "vision_encoder_launches_total",
++                "Submitted vision encoder graphs, excluding embedding replays.",
++                &self.vision_encodes,
++            ),
++            (
++                "vision_encoder_pairs_total",
++                "Submitted two-segment vision encoder graphs.",
++                &self.vision_pairs,
++            ),
+             (
+                 "vision_embedding_cache_evictions_total",
+                 "Vision embedding cache entries replaced to admit a new embedding.",
+diff --git a/helios/src/server/runtime.rs b/helios/src/server/runtime.rs
+index fbd5bcb2e58a66f6af524bfae0863e1fa48deef4..d60afeebbd009795346cf0e2c3480bc8b2d27c93 100644
+--- a/helios/src/server/runtime.rs
++++ b/helios/src/server/runtime.rs
+@@ -24,13 +24,40 @@ use vision_embedding_cache::{Key as VisionEmbeddingKey, Rows as VisionEmbeddingR
+ 
+ #[derive(Clone, Copy)]
+ struct VisionEmbeddingUse {
+-    row: usize,
++    rows: [Option<usize>; 2],
++    split: usize,
+     replay: bool,
+ }
+ 
++#[derive(Default)]
+ pub(super) struct PreparedVisionImage {
+     pub(super) inputs: crate::frontend::images::ProcessedImages,
+-    identity: Option<[u8; 32]>,
++    key: Option<VisionEmbeddingKey>,
++    next: Option<Box<PreparedVisionImage>>,
++    paired: bool,
++}
++
++impl PreparedVisionImage {
++    fn pair(&mut self) {
++        let second = &mut self.next.as_mut().unwrap().inputs;
++        // Qwen's packing stage consumes one contiguous patch extent. Preserve
++        // the original per-image keys and positions; the selector supplies
++        // the segment boundary to varlen attention and both cache writes.
++        let first = &mut self.inputs;
++        first.pixel_values.append(&mut second.pixel_values);
++        first.interpolation_indices.append(&mut second.interpolation_indices);
++        first.interpolation_weights.append(&mut second.interpolation_weights);
++        first.position_ids.append(&mut second.position_ids);
++        first.geometry[0].patches += second.geometry[0].patches;
++        first.geometry[0].tokens += second.geometry[0].tokens;
++        first.cu_seqlens[1] = first.geometry[0].patches as i32;
++        self.paired = true;
++    }
++}
++
++pub(super) struct VisionPreparation {
++    salt: Option<Arc<str>>,
++    next: Option<crate::frontend::images::PreparedImageInput>,
+ }
+ 
+ use crate::{
+@@ -2857,7 +2884,7 @@ pub(super) type ImagePreparationJob = (
+     RequestHandle,
+     crate::frontend::images::PreparedImageInput,
+     Arc<AtomicBool>,
+-    Option<Arc<str>>,
++    Option<VisionPreparation>,
+ );
+ pub(super) type ImagePreparationResult = (RequestHandle, Result<Option<PreparedVisionImage>>);
+ 
+@@ -2878,7 +2905,7 @@ impl ImagePreparation {
+         let worker_stop = stop.clone();
+         let worker_undrained = undrained.clone();
+         let thread = thread::spawn(move || {
+-            while let Ok((handle, image, cancelled, embedding_salt)) = jobs.recv() {
++            while let Ok((handle, image, cancelled, options)) = jobs.recv() {
+                 if worker_stop.load(Ordering::Acquire) {
+                     break;
+                 }
+@@ -2886,11 +2913,24 @@ impl ImagePreparation {
+                     Ok(None)
+                 } else {
+                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
+-                        let inputs = image.materialize_cached(store.as_ref())?;
+-                        let identity = embedding_salt.as_deref().and_then(|salt| {
+-                            vision_embedding_cache::image_identity(salt, image.geometry, &inputs)
+-                        });
+-                        Ok(Some(PreparedVisionImage { inputs, identity }))
++                        let salt = options.as_ref().and_then(|opts| opts.salt.as_deref());
++                        let prepare = |image: &crate::frontend::images::PreparedImageInput| -> Result<_> {
++                            let inputs = image.materialize_cached(store.as_ref())?;
++                            let key = if options.is_some() {
++                                vision_embedding_cache::image_key(salt, image.geometry, &inputs)?
++                            } else {
++                                None
++                            };
++                            Ok(PreparedVisionImage { inputs, key, ..Default::default() })
++                        };
++                        let mut prepared = prepare(&image)?;
++                        if let Some(next) = options.as_ref().and_then(|opts| opts.next.as_ref()) {
++                            if cancelled.load(Ordering::Acquire) {
++                                return Ok(None);
++                            }
++                            prepared.next = Some(Box::new(prepare(next)?));
++                        }
++                        Ok(Some(prepared))
+                     })) {
+                         Ok(result) => result,
+                         Err(_) => Err(Error::execution(
+@@ -3077,6 +3117,7 @@ struct Worker<'a> {
+     preparing_image: Option<RequestHandle>,
+     image_preparation_cursor: usize,
+     vision_embedding_cache: Option<(usize, VisionEmbeddingRows)>,
++    pack_vision_pairs: bool,
+     // Vision steps require both an empty queue and completion feedback.
+     vision_embedding_in_flight: Option<(crate::cache::Fence, VisionEmbeddingUse)>,
+     can_toggle_grammar_in_place: bool,
+@@ -3252,6 +3293,7 @@ impl<'a> Worker<'a> {
+             preparing_image: None,
+             image_preparation_cursor: 0,
+             vision_embedding_cache: None,
++            pack_vision_pairs: std::env::var_os("FLARE_VISION_PACK_PAIRS").as_deref() == Some(std::ffi::OsStr::new("1")),
+             vision_embedding_in_flight: None,
+             can_toggle_grammar_in_place: config.speculative_widths.is_empty()
+                 || sampling_graphs_bind_grammar_enabled(config),
+@@ -4385,7 +4427,16 @@ impl<'a> Worker<'a> {
+                 .filter(|active| active.request == handle)
+             {
+                 match prepared {
+-                    Ok(Some(images)) => {
++                    Ok(Some(mut images)) => {
++                        if let Some(next) = images.next.as_ref()
++                            && let Some((_, rows)) = &self.vision_embedding_cache
++                            && rows.can_pack(images.key, next.key)
++                        {
++                            self.scheduler.pack_vision_pair(
++                                handle, images.inputs.geometry[0].patches, next.inputs.geometry[0].patches,
++                            )?;
++                            images.pair();
++                        }
+                         active.prepared_image = Some(images);
+                         self.scheduler.conditioned_inputs_ready(handle, true)?;
+                     }
+@@ -5245,7 +5296,9 @@ impl<'a> Worker<'a> {
+ 
+     fn start_image_preparation(&mut self) -> Result<bool> {
+         let mut progress = false;
+-        if self.preparing_image.is_none() {
++        // Wait for cache publication (or failure) before deciding if another
++        // batch is cold. Unsalted encodes have no row to wait for.
++        if self.preparing_image.is_none() && self.vision_embedding_in_flight.is_none() {
+             if let Some(preparation) = &self.image_preparation {
+                 let total_slots = self
+                     .active
+@@ -5259,14 +5312,9 @@ impl<'a> Worker<'a> {
+                     let candidate = if let Some(active) =
+                         self.active.get(slot).and_then(Option::as_ref)
+                     {
+-                        if self.scheduler.request(active.request)?.phase == RequestPhase::Inbound {
+-                            None
+-                        } else if active.next_image
+-                            >= self
+-                                .scheduler
+-                                .request(active.request)?
+-                                .conditioned_input_end()
+-                        {
++                        let live = self.scheduler.request(active.request)?;
++                        let end = live.conditioned_input_end();
++                        if live.phase == RequestPhase::Inbound || active.next_image >= end {
+                             None
+                         } else {
+                             active.selected_images.get(active.next_image).map(|image| {
+@@ -5274,15 +5322,14 @@ impl<'a> Worker<'a> {
+                                     active.request,
+                                     image.clone(),
+                                     active.incoming.cancelled.clone(),
+-                                    if self.vision_embedding_cache.is_some()
+-                                        && active.incoming.prompt.conditioned_inputs.len() == 1
+-                                        && active.selected_images.len() == 1
+-                                        && image.feature_range.start == 0
+-                                    {
+-                                        active.incoming.prompt.cache_salt().map(Arc::from)
+-                                    } else {
+-                                        None
+-                                    },
++                                    self.vision_embedding_cache.as_ref().map(|_| VisionPreparation {
++                                        salt: active.incoming.prompt.cache_salt().map(Arc::from),
++                                        next: active.selected_images.get(active.next_image + 1)
++                                            .filter(|other| self.pack_vision_pairs && active.next_image + 1 < end
++                                                && vision_embedding_cache::pair_fits(
++                                                    image.geometry.patches, other.geometry.patches))
++                                            .cloned(),
++                                    }),
+                                 )
+                             })
+                         }
+@@ -5540,7 +5587,9 @@ impl<'a> Worker<'a> {
+             if used.replay && success {
+                 self.metrics.vision_embedding_hits.fetch_add(1, Ordering::Relaxed);
+             }
+-            self.vision_embedding_cache.as_mut().unwrap().1.finish(used.row, used.replay, success);
++            for row in used.rows.into_iter().flatten() {
++                self.vision_embedding_cache.as_mut().unwrap().1.finish(row, used.replay, success);
++            }
+             self.vision_embedding_in_flight = None;
+         }
+         if let Some(audio_variant) = audio_variant
+@@ -6679,22 +6728,24 @@ impl<'a> Worker<'a> {
+             let live = self.scheduler.request(request.request)?;
+             let image_slot = live.image_slot.ok_or("vision request lacks an image feature slot")?;
+             let image = &request.selected_images[request.next_image];
++            let offset = usize::try_from(live.feature_index(i32::try_from(image.feature_range.start)
++                .map_err(|_| "conditioned feature index exceeds integer range")?)?)
++                .map_err(|_| "conditioned feature destination is negative")?;
++            let prepared = request.prepared_image.take().ok_or("missing selected vision inputs")?;
+             if let Some(graph) = vision_replay_graph {
+-                inputs.pack_vision_embedding_replay(graph, request.request, image_slot, image.geometry.patches)?;
++                inputs.pack_vision_embedding_replay(graph, request.request, image_slot, image.geometry.patches, offset)?;
+             } else {
+-                inputs.pack_vision(
+-                    step, self.config, request.request, image_slot,
+-                    &request.prepared_image.as_ref().ok_or("missing selected vision inputs")?.inputs, 0,
+-                    usize::try_from(live.feature_index(i32::try_from(image.feature_range.start)
+-                        .map_err(|_| "conditioned feature index exceeds integer range")?)?)
+-                        .map_err(|_| "conditioned feature destination is negative")?,
+-                )?;
++                inputs.pack_vision(step, self.config, request.request, image_slot, &prepared.inputs, 0, offset)?;
+             }
+-            request.prepared_image = None;
+-            request.next_image += 1;
+-            self.preparing_image = None;
+-            self.scheduler
+-                .conditioned_inputs_ready(request.request, false)?;
++            request.next_image += if prepared.paired { 2 } else { 1 };
++            if !prepared.paired {
++                request.prepared_image = prepared.next.map(|next| *next);
++            }
++            let ready = request.prepared_image.is_some();
++            if !ready {
++                self.preparing_image = None;
++            }
++            self.scheduler.conditioned_inputs_ready(request.request, ready)?;
+         } else if step.kind == GraphKind::AudioEncode {
+             let slot = step.lanes[0].request.slot as usize;
+             let request = self.active[slot]
+@@ -6748,19 +6799,31 @@ impl<'a> Worker<'a> {
+         }
+         let (_, rows) = self.vision_embedding_cache.as_mut()?;
+         let request = self.active[step.lanes[0].request.slot as usize].as_ref()?;
+-        let key = VisionEmbeddingKey {
+-            identity: request.prepared_image.as_ref()?.identity?,
+-            bucket: step.token_capacity,
+-        };
+-        if let Some(row) = rows.lookup(key) {
+-            return Some(VisionEmbeddingUse { row, replay: true });
++        let image = request.prepared_image.as_ref()?;
++        let mut used = VisionEmbeddingUse { rows: [None; 2], split: 0, replay: false };
++        // The scheduler can choose an oversized graph during cost discovery.
++        // Never replay those bits as though they came from a smaller graph.
++        let actual = |key| VisionEmbeddingKey { bucket: step.token_capacity, ..key };
++        let mut keys = [image.key.map(actual), None];
++        if image.paired {
++            used.split = request.selected_images[request.next_image].geometry.patches;
++            keys[1] = image.next.as_ref()?.key.map(actual);
++        } else if let Some(row) = keys[0].and_then(|key| rows.lookup(key)) {
++            used.rows[0] = Some(row);
++            used.replay = true;
++            return Some(used);
+         }
+-        self.metrics.vision_embedding_misses.fetch_add(1, Ordering::Relaxed);
+-        let (row, evicted) = rows.reserve(key)?;
+-        if evicted {
+-            self.metrics.vision_embedding_evictions.fetch_add(1, Ordering::Relaxed);
++        for (destination, key) in used.rows.iter_mut().zip(keys) {
++            let Some(key) = key else { continue };
++            self.metrics.vision_embedding_misses.fetch_add(1, Ordering::Relaxed);
++            if let Some((row, evicted)) = rows.reserve(key) {
++                *destination = Some(row);
++                if evicted {
++                    self.metrics.vision_embedding_evictions.fetch_add(1, Ordering::Relaxed);
++                }
++            }
+         }
+-        Some(VisionEmbeddingUse { row, replay: false })
++        (used.split > 0 || used.rows[0].is_some()).then_some(used)
+     }
+ 
+     fn submit<E: RuntimeExecutor>(&mut self, executor: &mut E, step: &ScheduledPlan) -> Result<bool> {
+@@ -6789,6 +6852,9 @@ impl<'a> Worker<'a> {
+         }
+         validate_sampling_admissions(step, &self.admissions)?;
+         let fence = executor.next_fence()?;
++        if step.kind == GraphKind::Vision && self.vision_embedding_in_flight.is_some() {
++            return Ok(false);
++        }
+         let vision_embedding = self.choose_vision_embedding(step);
+         let replay_graph = vision_embedding.filter(|used| used.replay)
+             .and_then(|_| self.vision_embedding_cache.as_ref().map(|(index, _)| *index));
+@@ -6850,12 +6916,18 @@ impl<'a> Worker<'a> {
+                 });
+             }
+         }
+-        let vision_row = vision_embedding.map_or(-1, |used| used.row as i32).to_le_bytes();
++        let mut selector = [0u8; 12];
+         if step.kind == GraphKind::Vision && executor.manifest().graphs[graph].input_bindings.iter()
+             .any(|binding| binding.buffer_name == crate::execution::VISION_EMBEDDING_ROW)
+         {
++            let [first, second] = vision_embedding.map_or([None; 2], |used| used.rows);
++            let fields = [first.map_or(-1, |r| r as i32), second.map_or(-1, |r| r as i32),
++                vision_embedding.map_or(0, |used| used.split as i32)];
++            for (bytes, field) in selector.chunks_exact_mut(4).zip(fields) {
++                bytes.copy_from_slice(&field.to_le_bytes());
++            }
+             uploads.push(crate::execution::Upload {
+-                buffer: crate::execution::VISION_EMBEDDING_ROW, offset: 0, bytes: &vision_row,
++                buffer: crate::execution::VISION_EMBEDDING_ROW, offset: 0, bytes: &selector,
+             });
+         }
+         let submitted_ns = super::observation::monotonic_ns();
+@@ -6894,7 +6966,13 @@ impl<'a> Worker<'a> {
+         if submitted? != Some(fence) {
+             return Err("executor refused a reserved scheduler submission".into());
+         }
+-        if let Some(used) = vision_embedding {
++        if step.kind == GraphKind::Vision && replay_graph.is_none() {
++            self.metrics.vision_encodes.fetch_add(1, Ordering::Relaxed);
++            if vision_embedding.is_some_and(|used| used.split > 0) {
++                self.metrics.vision_pairs.fetch_add(1, Ordering::Relaxed);
++            }
++        }
++        if let Some(used) = vision_embedding.filter(|used| used.rows.iter().any(Option::is_some)) {
+             debug_assert!(self.vision_embedding_in_flight.is_none());
+             self.vision_embedding_in_flight = Some((fence, used));
+         }
+@@ -8925,7 +9003,7 @@ mod tests {
+         assert_eq!(failure_metrics.failed.load(Ordering::Relaxed), 1);
+         let mut preparing_image = Some(failed);
+         active[failed.slot as usize].as_mut().unwrap().prepared_image =
+-            Some(PreparedVisionImage { inputs: Default::default(), identity: None });
++            Some(PreparedVisionImage::default());
+         cancel_stopped(
+             &stopped,
+             &mut scheduler,
+diff --git a/helios/src/server/runtime/phase_tests.rs b/helios/src/server/runtime/phase_tests.rs
+index 15606250468ce85d84fa2a185669d4bc7a1ef308..e584cc5539edf9e3fe8d1e4ab385dba044228e44 100644
+--- a/helios/src/server/runtime/phase_tests.rs
++++ b/helios/src/server/runtime/phase_tests.rs
+@@ -7459,7 +7459,7 @@ fn clear_active_slot_retains_in_flight_preparing_image_until_stale_reply_arrives
+     res_tx
+         .send((
+             handle,
+-            Ok(Some(PreparedVisionImage { inputs: Default::default(), identity: None })),
++            Ok(Some(PreparedVisionImage::default())),
+         ))
+         .unwrap();
+     assert!(worker.complete_image_preparation().unwrap());
+@@ -7665,7 +7665,7 @@ fn handle_sleep_waits_for_cancelled_in_flight_image_preparation_and_rejects_undr
+             res_tx
+                 .send((
+                     handle,
+-                    Ok(Some(PreparedVisionImage { inputs: Default::default(), identity: None })),
++                    Ok(Some(PreparedVisionImage::default())),
+                 ))
+                 .unwrap();
+         });
+diff --git a/helios/src/server/runtime/vision_embedding_cache.rs b/helios/src/server/runtime/vision_embedding_cache.rs
+index cf22861139a09b5ccf32ec76e0eb21ee52d7f12a..a473db977b621fc3753eab2ee955ced465b6579d 100644
+--- a/helios/src/server/runtime/vision_embedding_cache.rs
++++ b/helios/src/server/runtime/vision_embedding_cache.rs
+@@ -20,16 +20,12 @@ fn tensor_bytes<T: Copy>(values: &[T]) -> &[u8] {
+ }
+ 
+ #[cfg(feature = "server")]
+-pub(super) fn image_identity(
+-    salt: &str,
++fn validate(
+     geometry: crate::frontend::images::ImageGeometry,
+     images: &crate::frontend::images::ProcessedImages,
+-) -> Option<[u8; 32]> {
+-    use sha2::{Digest, Sha256};
+-
++) -> crate::Result<()> {
+     let patches = geometry.patches;
+-    if salt.is_empty()
+-        || images.geometry.as_slice() != [geometry]
++    if images.geometry.as_slice() != [geometry]
+         || patches == 0
+         || !patches.is_multiple_of(4)
+         || geometry.tokens != patches / 4
+@@ -40,8 +36,33 @@ pub(super) fn image_identity(
+         || images.interpolation_weights.len() != patches
+         || images.cu_seqlens.as_slice() != [0, patches as i32]
+     {
+-        return None;
++        return Err("invalid vision attachment geometry".into());
+     }
++    Ok(())
++}
++
++fn bucket(patches: usize) -> Option<usize> {
++    [256, 1024, 4096, 16384].into_iter().find(|&n| n >= patches)
++}
++
++// Combining images must not promote either one to a different encoder:
++// quantized projection rounding can differ across captured capacities.
++pub(super) fn pair_fits(a: usize, b: usize) -> bool {
++    a > 0 && b > 0 && bucket(a.min(b))
++        .is_some_and(|cap| a.checked_add(b).is_some_and(|total| total <= cap))
++}
++
++#[cfg(feature = "server")]
++pub(super) fn image_key(
++    salt: Option<&str>,
++    geometry: crate::frontend::images::ImageGeometry,
++    images: &crate::frontend::images::ProcessedImages,
++) -> crate::Result<Option<Key>> {
++    use sha2::{Digest, Sha256};
++
++    validate(geometry, images)?;
++    let Some(salt) = salt.filter(|s| !s.is_empty()) else { return Ok(None) };
++    let patches = geometry.patches;
+     let mut input = Sha256::new();
+     input.update(b"flare-qwen4-vision-embedding-input-v1\0");
+     input.update((salt.len() as u64).to_le_bytes());
+@@ -52,7 +73,10 @@ pub(super) fn image_identity(
+     input.update(tensor_bytes(&images.interpolation_weights));
+     input.update(tensor_bytes(&images.position_ids));
+     input.update(tensor_bytes(&images.cu_seqlens));
+-    Some(input.finalize().into())
++    // Pairing prediction only: lookup and publication use the actual graph.
++    let bucket = bucket(patches)
++        .ok_or("vision attachment exceeds prepared buckets")?;
++    Ok(Some(Key { identity: input.finalize().into(), bucket }))
+ }
+ 
+ pub(super) struct Rows {
+@@ -67,6 +91,15 @@ impl Rows {
+         Self { rows: vec![None; entries], busy: vec![false; entries], lru: VecDeque::with_capacity(entries) }
+     }
+ 
++    pub(super) fn can_pack(&self, first: Option<Key>, second: Option<Key>) -> bool {
++        match (first, second) {
++            (None, None) => true,
++            (Some(a), Some(b)) => self.rows.len() >= 2 && a != b
++                && !self.rows.contains(&Some(a)) && !self.rows.contains(&Some(b)),
++            _ => false,
++        }
++    }
++
+     pub(super) fn lookup(&mut self, key: Key) -> Option<usize> {
+         let pos = self.lru.iter().position(|&row| self.rows[row] == Some(key))?;
+         let row = self.lru.remove(pos).unwrap();
+@@ -75,6 +108,9 @@ impl Rows {
+     }
+ 
+     pub(super) fn reserve(&mut self, key: Key) -> Option<(usize, bool)> {
++        if self.rows.contains(&Some(key)) {
++            return None;
++        }
+         let empty = self.rows.iter().enumerate().position(|(row, key)| key.is_none() && !self.busy[row]);
+         let row = empty.or_else(|| self.lru.pop_front())?;
+         self.rows[row] = Some(key);
+@@ -112,6 +148,9 @@ mod tests {
+     #[cfg(feature = "server")]
+     #[test]
+     fn vision_embedding_identity_covers_actual_pixels_and_metadata() {
++        let image_identity = |salt: &str, geometry, image: &crate::frontend::images::ProcessedImages| {
++            image_key(Some(salt), geometry, image).ok().flatten().map(|key| key.identity)
++        };
+         use crate::frontend::images::{ImageGeometry, ProcessedImages};
+         let geometry = ImageGeometry { height: 32, width: 32, grid_thw: [1, 2, 2], patches: 4, tokens: 1 };
+         let image = ProcessedImages {
+@@ -153,6 +192,34 @@ mod tests {
+         assert_eq!(cache.lookup(target), Some(0), "a stale reader cannot corrupt a published embedding");
+     }
+ 
++    #[test]
++    fn vision_embedding_pairs_preserve_both_encoder_capacities() {
++        assert!(pair_fits(400, 576));
++        assert!(pair_fits(512, 512));
++        assert!(pair_fits(8192, 8192));
++        assert!(!pair_fits(256, 576));
++        assert!(!pair_fits(576, 256));
++        assert!(!pair_fits(576, 640));
++        assert!(!pair_fits(8192, 8196));
++        assert!(!pair_fits(4, usize::MAX));
++    }
++
++    #[test]
++    fn vision_embedding_pairs_only_independent_cold_inputs() {
++        let mut cache = Rows::new(2);
++        let (a, b) = (key(1, 1, 1024), key(1, 2, 1024));
++        assert!(cache.can_pack(Some(a), Some(b)));
++        assert!(cache.can_pack(None, None));
++        assert!(!cache.can_pack(Some(a), Some(a)));
++        cache.reserve(a).unwrap();
++        assert_eq!(cache.reserve(a), None);
++        assert!(!cache.can_pack(Some(b), Some(a)));
++        cache.finish(0, false, true);
++        assert!(!cache.can_pack(Some(a), Some(b)));
++        assert!(!cache.can_pack(Some(b), Some(a)));
++        assert!(!Rows::new(1).can_pack(Some(a), Some(b)));
++    }
++
+     #[test]
+     fn vision_embedding_cache_evicts_only_idle_lru_and_drops_failed_writes() {
+         let mut cache = Rows::new(2);

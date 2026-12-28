@@ -30,12 +30,6 @@ _MIB = 1024 * 1024
 _TARGET = "aarch64-unknown-linux-gnu"
 _UV_DIR = f"uv-{_TARGET}"
 _RUST_DIR = f"rust-1.100.1-{_TARGET}"
-_FLARE = _Asset(
-    "https://github.com/NVIDIA/hyperflare-inference/releases/download/v0.7.7/flare-linux-arm64.tgz",
-    "b87f314ceacc53db98f776704edd89122d93cc24e92825dfc4e45ce2d3357484",
-    512 * _MIB,
-    1024 * _MIB,
-)
 _UV = _Asset(
     f"https://github.com/astral-sh/uv/releases/download/0.13.6/{_UV_DIR}.tar.gz",
     "229e194255c7958d86d56e8790d969a6f74736592133f0dfd0076f754c642c1d",
@@ -132,16 +126,8 @@ def _executable(path: Path, asset: _Asset) -> Path:
     return path
 
 
-def install_flare(root: Path) -> Path:
-    """Install the pinned Flare 0.7.7 arm64 runtime and notices."""
-    _unpack(root, _FLARE, root)
-    return _executable(root / "flare/flare", _FLARE)
-
-
-def install_build_tools(root: Path) -> None:
-    """Install uv and a Rust host sysroot without executing upstream installers."""
-    _unpack(root, _UV, root / "uv", (_UV_DIR,))
-    _executable(root / "uv/uv", _UV)
+def install_rust(root: Path) -> None:
+    """Install a pinned Rust host sysroot without executing upstream installers."""
     rust = root / "rust"
     components = tuple(f"{_RUST_DIR}/{name}" for name in ("rustc", "cargo", f"rust-std-{_TARGET}"))
     # Rust's component manifests are inputs to its installer, not payload files.
@@ -150,3 +136,10 @@ def install_build_tools(root: Path) -> None:
     _executable(rust / "bin/cargo", _RUST)
     if not any((rust / "lib" / "rustlib" / _TARGET / "lib").glob("libstd-*.rlib")):
         raise RuntimeError(f"{_RUST.filename}: missing host standard library")
+
+
+def install_build_tools(root: Path) -> None:
+    """Install uv and the pinned Rust host sysroot for the exporter."""
+    _unpack(root, _UV, root / "uv", (_UV_DIR,))
+    _executable(root / "uv/uv", _UV)
+    install_rust(root)

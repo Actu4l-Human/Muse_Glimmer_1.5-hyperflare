@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Hyperflare serving quickstart
+    url: https://github.com/NVIDIA/hyperflare-inference/blob/main/QUICKSTART.md
+    about: Native Flare installation, prepared cores and publisher review.

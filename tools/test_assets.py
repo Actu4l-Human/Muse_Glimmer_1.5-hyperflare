@@ -28,7 +28,7 @@ def _archive(files, *, compression="gz", extra=()):
     with tarfile.open(fileobj=buffer, mode=f"w:{compression}") as archive:
         for name, data in files.items():
             member = tarfile.TarInfo(name)
-            member.mode = 0o755 if Path(name).name in {"flare", "uv", "rustc", "cargo"} else 0o644
+            member.mode = 0o755 if Path(name).name in {"uv", "rustc", "cargo"} else 0o644
             member.size = len(data)
             archive.addfile(member, io.BytesIO(data))
         for member in extra:
@@ -54,58 +54,43 @@ class InstallTest(unittest.TestCase):
         settings = {"sha256": hashlib.sha256(payload).hexdigest(), **overrides}
         self.enterContext(patch.object(assets, pin_name, replace(pin, **settings)))
 
-    def test_flare_installs_executable_and_retains_notices(self):
-        self._serve("_FLARE", _archive({
-            "flare/flare": b"flare executable",
-            "flare/LICENSE": b"license",
-            "THIRD_PARTY_NOTICES": b"upstream notices",
-        }))
-        cli = assets.install_flare(self.root)
-        self.assertEqual(cli, self.root / "flare/flare")
-        self.assertEqual(cli.read_bytes(), b"flare executable")
-        self.assertTrue(os.access(cli, os.X_OK))
-        self.assertEqual((self.root / "flare/LICENSE").read_bytes(), b"license")
-        self.assertEqual((self.root / "THIRD_PARTY_NOTICES").read_bytes(), b"upstream notices")
-
     def test_checksum_failure_leaves_no_extracted_files(self):
-        self._serve("_FLARE", _archive({"flare/flare": b"different bytes"}), sha256="0" * 64)
+        self._serve("_UV", _archive({"uv-aarch64-unknown-linux-gnu/uv": b"different bytes"}), sha256="0" * 64)
         with self.assertRaisesRegex(RuntimeError, "SHA-256"):
-            assets.install_flare(self.root)
+            assets.install_build_tools(self.root)
         self.assertEqual(list(self.root.iterdir()), [])
 
     def test_oversize_download_is_refused_without_content_length(self):
-        payload = _archive({"flare/flare": b"flare executable"})
-        self._serve("_FLARE", payload, max_bytes=len(payload) - 1)
+        payload = _archive({"uv-aarch64-unknown-linux-gnu/uv": b"uv executable"})
+        self._serve("_UV", payload, max_bytes=len(payload) - 1)
         with self.assertRaisesRegex(RuntimeError, "download size"):
-            assets.install_flare(self.root)
+            assets.install_build_tools(self.root)
         self.assertEqual(list(self.root.iterdir()), [])
 
     def test_extracted_size_is_bounded(self):
-        self._serve("_FLARE", _archive({"flare/flare": b"x" * 2000}), max_extracted=1999)
+        self._serve("_UV", _archive({"uv-aarch64-unknown-linux-gnu/uv": b"x" * 2000}), max_extracted=1999)
         with self.assertRaisesRegex(RuntimeError, "extracted size"):
-            assets.install_flare(self.root)
-        self.assertFalse((self.root / "flare/flare").exists())
+            assets.install_build_tools(self.root)
+        self.assertFalse((self.root / "uv/uv").exists())
 
     def test_parent_path_is_refused_even_with_a_matching_checksum(self):
-        self._serve("_FLARE", _archive({"flare/../../outside": b"do not write"}))
+        self._serve("_UV", _archive({"uv-aarch64-unknown-linux-gnu/../../outside": b"do not write"}))
         with self.assertRaisesRegex(RuntimeError, "archive path"):
-            assets.install_flare(self.root)
+            assets.install_build_tools(self.root)
         self.assertFalse((self.root.parent / "outside").exists())
 
     def test_archive_links_are_refused(self):
-        link = tarfile.TarInfo("flare/flare")
+        link = tarfile.TarInfo("uv-aarch64-unknown-linux-gnu/uv")
         link.type = tarfile.SYMTYPE
         link.linkname = "../outside"
-        self._serve("_FLARE", _archive({}, extra=(link,)))
+        self._serve("_UV", _archive({}, extra=(link,)))
         with self.assertRaisesRegex(RuntimeError, "archive member"):
-            assets.install_flare(self.root)
-        self.assertFalse((self.root / "flare/flare").is_symlink())
+            assets.install_build_tools(self.root)
+        self.assertFalse((self.root / "uv/uv").is_symlink())
 
-    def test_builder_merges_only_the_required_components(self):
-        uv = "uv-aarch64-unknown-linux-gnu"
+    def _serve_rust(self):
         rust = "rust-1.100.1-aarch64-unknown-linux-gnu"
         target = "aarch64-unknown-linux-gnu"
-        self._serve("_UV", _archive({f"{uv}/uv": b"uv executable"}))
         self._serve("_RUST", _archive({
             f"{rust}/install.sh": b"not an installation command",
             f"{rust}/rustc/bin/rustc": b"compiler",
@@ -115,6 +100,16 @@ class InstallTest(unittest.TestCase):
             f"{rust}/rust-std-{target}/lib/rustlib/{target}/lib/libstd-012345.rlib": b"stdlib",
             f"{rust}/rust-docs/share/doc/rust/html/index.html": b"unneeded docs",
         }, compression="xz"))
+
+    def test_rust_only_needs_no_uv_download(self):
+        self._serve_rust()
+        assets.install_rust(self.root)
+        self.assertTrue(os.access(self.root / "rust/bin/cargo", os.X_OK))
+        self.assertFalse((self.root / "uv").exists())
+
+    def test_builder_merges_only_the_required_components(self):
+        self._serve("_UV", _archive({"uv-aarch64-unknown-linux-gnu/uv": b"uv executable"}))
+        self._serve_rust()
         assets.install_build_tools(self.root)
         for name, data in {
             "uv/uv": b"uv executable",

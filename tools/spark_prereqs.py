@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
 
 
 _NATIVE_PACKAGES = (
@@ -97,6 +98,30 @@ def _check_prerequisites() -> list[str]:
 
 
 def ensure_prerequisites() -> None:
+    """Check native requirements, offering installation only on an interactive terminal."""
+    missing = _check_prerequisites()
+    if not missing:
+        return
+
+    command = ['/usr/bin/sudo', '-H', '--', '/usr/bin/apt-get', '--no-remove',
+               '--no-install-recommends', 'install', *missing]
+    display = shlex.join(command)
+    problem = f'Missing Spark packages: {", ".join(missing)}.'
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        raise RuntimeError(f'{problem} Run ./start.sh from a terminal or ask your administrator to run: {display}')
+    print(f'{problem}\nUsing existing APT sources only.\n  {display}\nRun this command? [y/N] ',
+          file=sys.stderr, end='', flush=True)
+    if sys.stdin.readline().strip().lower() not in ('y', 'yes'):
+        raise RuntimeError(f'{problem} No package installation authorized.')
+
+    try:
+        subprocess.run(command, env=_SYSTEM_ENV, cwd='/', check=True)
+    except (OSError, subprocess.CalledProcessError):
+        raise RuntimeError('Spark package installation failed. Review the APT output and permissions; '
+                           'ask your administrator to refresh the existing package indexes if needed. '
+                           'If the CUDA toolkit package is unavailable, provision CUDA 13.x with CUPTI '
+                           'separately and set CUDA_HOME before retrying.') from None
+
     missing = _check_prerequisites()
     if missing:
-        raise RuntimeError('Ask your administrator to install the missing Spark packages: ' + ' '.join(missing))
+        raise RuntimeError(f'APT completed, but Spark packages are still missing: {", ".join(missing)}.')

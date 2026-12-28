@@ -1,0 +1,311 @@
+diff --git a/helios/src/scheduler/cost.rs b/helios/src/scheduler/cost.rs
+index a2287af7960b24f0a5a9496e40f7dbe6e66b278c..c9bf8955be7c0c1d5093662804c44ad63b139d44 100644
+--- a/helios/src/scheduler/cost.rs
++++ b/helios/src/scheduler/cost.rs
+@@ -875,8 +875,7 @@ enum ObservationState {
+     /// No valid observation in the current freshness epoch.
+     #[default]
+     Unmeasured,
+-    /// One observation in the current freshness epoch; eligible for early staleness if a
+-    /// confirmed warm sibling in the same batch is substantially faster.
++    /// One observation in the current freshness epoch, subject to sibling checks.
+     SingleSample,
+     /// Single-sample observation marked stale after a warm sibling contradicted it,
+     /// keeping its measured cost for ranking until funded refresh re-measures it.
+@@ -1282,8 +1281,7 @@ pub(super) struct ActionCosts {
+     entries: Vec<(Key, Estimate)>,
+     index: std::collections::HashMap<Key, usize>,
+     batches: [Vec<usize>; 12],
+-    /// Indices into `entries` for `GraphKind::Speculative`, grouped and sorted by `batch`
+-    /// so `mark_cold_siblings_stale` only scans peers in the same batch.
++    /// Speculative entry indices grouped by increasing batch capacity.
+     spec_entries_by_batch: Vec<(usize, Vec<usize>)>,
+     packed_round_durations: [Vec<Vec<Option<u64>>>; 2],
+     /// True once any speculative entry carries a distinct deep-context (`bin == 1`) duration,
+@@ -2510,6 +2508,18 @@ impl ActionCosts {
+         })
+     }
+ 
++    pub fn is_stale_single_sample_for_spec_bin(&self, key: Key, spec_bin: usize) -> bool {
++        let bin = spec_bin.min(1);
++        self.entry(key).is_some_and(|estimate| {
++            let slot = &estimate.spec_bins[bin];
++            key.kind == GraphKind::Speculative
++                && slot.nanos != 0
++                && !slot.seeded
++                && slot.state == ObservationState::StaleSingleSample
++                && self.now_ns.saturating_sub(slot.observed_at_ns) < self.ttl_ns
++        })
++    }
++
+     pub fn is_fresh_for_step(&self, step: &ScheduledStep, key: Key) -> bool {
+         if key.kind == GraphKind::Speculative {
+             self.is_fresh_for_spec_bin(key, spec_context_bin(step))
+@@ -2988,7 +2998,8 @@ impl ActionCosts {
+     /// immediate upper-bound clamping. Only in-domain executions whose occupancy dominates
+     /// the narrower sibling's observed occupancy (or near-full executions when clamping a
+     /// seeded/unmeasured multi-batch prior) may clamp narrower siblings.
+-    /// Strictly wider siblings are never marked anomalous for being slower than narrower ones.
++    /// Across batches, compare only single samples with matching per-row geometry whose
++    /// per-row occupancy the warm execution covers.
+     fn mark_cold_siblings_stale(
+         &mut self,
+         warm_key: Key,
+@@ -3012,6 +3023,35 @@ impl ActionCosts {
+         let warm_full_for_persistence =
+             spec_is_full_for_persistence_with_prev(warm_key, prev_batch, warm_lanes, warm_tokens);
+         let warm_target = spec_target_tokens(warm_key);
++        // With equal per-row geometry, compare time per row. A single slow replay
++        // can lose every ordinary comparison. Allow a funded recheck, but never
++        // extrapolate a larger batch's price from a smaller one. The warm execution
++        // must have filled its rows at least as far as the larger sample did, so an
++        // under-filled warm cohort is not evidence against a fuller larger batch.
++        for (_, indices) in &self.spec_entries_by_batch[batch_pos + 1..] {
++            for &idx in indices {
++                let (key, estimate) = &mut self.entries[idx];
++                let slot = &mut estimate.spec_bins[bin];
++                if slot.state == ObservationState::SingleSample
++                    && key.drafts == warm_key.drafts
++                    && key.tokens == warm_key.tokens
++                    && key.packed as u128 * warm_key.batch as u128
++                        == warm_key.packed as u128 * key.batch as u128
++                    && slot.fresh(now_ns, ttl_ns)
++                    && warm_lanes as u128 * key.batch as u128
++                        >= slot.lanes as u128 * warm_key.batch as u128
++                    && warm_tokens as u128 * key.batch as u128
++                        >= slot.tokens as u128 * warm_key.batch as u128
++                    && u128::from(slot.nanos) * warm_key.batch as u128
++                        > u128::from(warm_nanos) * key.batch as u128
++                {
++                    slot.state = ObservationState::StaleSingleSample;
++                    if bin == 0 {
++                        estimate.state = ObservationState::StaleSingleSample;
++                    }
++                }
++            }
++        }
+         let mut touched_deep = false;
+         for &idx in &self.spec_entries_by_batch[batch_pos].1 {
+             let (other_key, other) = &mut self.entries[idx];
+@@ -3346,6 +3386,66 @@ mod tests {
+         assert_eq!(w2_record.nanos, 12_000_000);
+     }
+ 
++    #[test]
++    fn larger_batch_recheck_requires_a_slower_single_sample_with_matching_row_geometry() {
++        let kind = GraphKind::Speculative;
++        for (drafts, width, packed, time, stale) in [
++            (3, 4, 10, 101, true),
++            (3, 4, 10, 100, false),
++            (4, 4, 10, 101, false),
++            (3, 3, 10, 101, false),
++            (3, 4, 11, 101, false),
++        ] {
++            let mut small = make_test_graph("small", kind, 2, 4);
++            small.draft_tokens = 3;
++            small.packed_token_capacity = 5;
++            let mut large = make_test_graph("large", kind, 4, width);
++            large.draft_tokens = drafts;
++            large.packed_token_capacity = packed;
++            let mut costs = ActionCosts::prepared(&[small, large], 8).unwrap();
++            let small = super::Key { kind, batch: 2, drafts: 3, tokens: 4, packed: 5, prefill: 0 };
++            let large = super::Key { kind, batch: 4, drafts, tokens: width, packed, prefill: 0 };
++            let full = |key: super::Key| (key.batch, super::spec_cohort_target_tokens(key, key.batch));
++            costs.advance_to(1, 1_000);
++            for bin in [0, 1] {
++                costs.observe_key_with_prefill(large, make_test_timing(time), None, bin, full(large));
++            }
++            costs.advance_to(2, 1_000);
++            costs.observe_key_with_prefill(small, make_test_timing(50), None, 1, full(small));
++            assert!(costs.is_fresh_for_spec_bin(large, 1));
++            costs.observe_key_with_prefill(small, make_test_timing(50), None, 1, full(small));
++            assert_eq!(costs.observation_for_spec_bin(large, 1), Some((time, Some(1), !stale)));
++            assert!(costs.is_fresh_for_spec_bin(large, 0));
++            costs.observe_key_with_prefill(large, make_test_timing(time), None, 1, full(large));
++            costs.observe_key_with_prefill(small, make_test_timing(50), None, 1, full(small));
++            assert!(costs.is_fresh_for_spec_bin(large, 1));
++        }
++    }
++
++    #[test]
++    fn larger_batch_recheck_requires_covered_occupancy_and_matching_packed_capacity() {
++        let kind = GraphKind::Speculative;
++        for (packed, warm_tokens, stale) in [(10, 5, true), (10, 4, false), (11, 5, false)] {
++            let mut small = make_test_graph("small", kind, 2, 4);
++            small.draft_tokens = 3;
++            small.packed_token_capacity = 5;
++            let mut large = make_test_graph("large", kind, 4, 4);
++            large.draft_tokens = 3;
++            large.packed_token_capacity = packed;
++            let mut costs = ActionCosts::prepared(&[small, large], 8).unwrap();
++            let small = super::Key { kind, batch: 2, drafts: 3, tokens: 4, packed: 5, prefill: 0 };
++            let large = super::Key { kind, batch: 4, drafts: 3, tokens: 4, packed, prefill: 0 };
++            costs.advance_to(1, 1_000);
++            costs.observe_key_with_prefill(large, make_test_timing(101), None, 0, (4, 10));
++            costs.advance_to(2, 1_000);
++            for _ in 0..2 {
++                costs.observe_key_with_prefill(small, make_test_timing(50), None, 0, (2, warm_tokens));
++            }
++            assert_eq!(costs.is_fresh_for_spec_bin(large, 0), !stale);
++            assert_eq!(costs.is_stale_single_sample_for_spec_bin(large, 0), stale);
++        }
++    }
++
+     #[test]
+     fn mark_cold_siblings_stale_never_invalidates_strictly_wider_single_sample_shapes() {
+         let make = |name: &str, drafts, width| GraphDescriptor {
+diff --git a/helios/src/scheduler/policy.rs b/helios/src/scheduler/policy.rs
+index b9a09d3c374a64cad639596a3ecee28a572a1c7a..7635d9c332f8b62d0709c152ee0b25f90d7ecb8e 100644
+--- a/helios/src/scheduler/policy.rs
++++ b/helios/src/scheduler/policy.rs
+@@ -4153,9 +4153,9 @@ impl RequestScheduler {
+             for (order, target) in targets {
+                 if best.is_some_and(|(best_order, _, _)| best_order < order) { break; }
+                 choices.clear();
+-                choices.extend(candidates.iter().copied().filter(|candidate| {
++                choices.extend(candidates.iter().enumerate().filter_map(|(idx, &candidate)| {
+                     if candidate.cost_key() != target {
+-                        return false;
++                        return None;
+                     }
+                     if candidate.kind == GraphKind::Speculative {
+                         let bin = self.active_spec_bin_for_mask(candidate.mask);
+@@ -4165,11 +4165,14 @@ impl RequestScheduler {
+                                 && Some(bin) == ordinary_spec_bin)
+                             || self.costs.duration_for_spec_bin(target, bin).unwrap_or(0) == 0
+                             || self.costs.is_fresh_for_spec_bin(target, bin)
++                            // `idx >= ordinary_count` is `prune_padding`'s padding-dominated tail.
++                            || (idx >= ordinary_count
++                                && self.costs.is_stale_single_sample_for_spec_bin(target, bin))
+                         {
+-                            return false;
++                            return None;
+                         }
+                         let active_tokens = if candidate.packed_token_capacity != 0 {
+-                            let lengths = self.candidate_round_lengths(candidate);
++                            let lengths = self.candidate_round_lengths(&candidate);
+                             bits(candidate.mask).map(|slot| lengths[slot]).sum::<usize>()
+                         } else {
+                             bits(candidate.mask)
+@@ -4180,7 +4183,7 @@ impl RequestScheduler {
+                                 .sum::<usize>()
+                         };
+                         if !self.costs.spec_in_refresh_domain(target, active_lanes, active_tokens) {
+-                            return false;
++                            return None;
+                         }
+                     }
+                     if matches!(candidate.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+@@ -4197,7 +4200,7 @@ impl RequestScheduler {
+                                     request, cut, age_price,
+                                 ))
+                         {
+-                            return false;
++                            return None;
+                         }
+                     } else if candidate.kind.is_prefill() && candidate.batch >= 2 {
+                         let non_terminal = self.is_non_terminal_prefill_step(
+@@ -4225,15 +4228,15 @@ impl RequestScheduler {
+                                     cut,
+                                 )
+                             {
+-                                return false;
++                                return None;
+                             }
+                             total_work += work;
+                         }
+                         if total_work > candidate.packed_token_capacity {
+-                            return false;
++                            return None;
+                         }
+                     }
+-                    true
++                    Some(candidate)
+                 }));
+                 if let Some(candidate) = choices.iter().copied().max_by(compare) {
+                     if best.is_none_or(|(_, _, previous)| compare(&candidate, &previous).is_gt()) {
+diff --git a/helios/src/scheduler/policy_tests.rs b/helios/src/scheduler/policy_tests.rs
+index 9118bd9c42b0bee3064b54bf747592520d24901a..3d9458be807b246b7dfab3721f3ce1e823f1a252 100644
+--- a/helios/src/scheduler/policy_tests.rs
++++ b/helios/src/scheduler/policy_tests.rs
+@@ -911,6 +911,80 @@ fn stale_graph_cost_retains_its_last_valid_observation_and_resets_the_median() {
+     assert_eq!(s.estimated_duration_ns(&plan), Some(12 * MS));
+ }
+ 
++#[test]
++fn funded_confirmation_recovers_an_isolated_speculative_timing() {
++    let mut s = cold_engine(4, true);
++    s.configure_policy(PolicyConfig::throughput()).unwrap();
++    s.speculative_graphs(&[(2, 1), (4, 1)]).unwrap();
++    for id in 1..=4 {
++        add_active_decoder(&mut s, id, 64, 256);
++    }
++    let cold = measured_step(&mut s, 140 * MS, 0);
++    assert_eq!((cold.batch_capacity, cold.origin), (4, PlanOrigin::Discovery));
++    assert_eq!(measured_step(&mut s, 58 * MS, 0).batch_capacity, 2);
++    while s.refresh_credit_ns() < refresh::CREDIT_CAP_NS {
++        let plan = measured_step(&mut s, 58 * MS, 0);
++        assert_eq!((plan.batch_capacity, plan.origin), (2, PlanOrigin::Ordinary));
++    }
++    assert!(s.now_ns < s.policy.estimate_ttl_ns);
++    let retry = measured_step(&mut s, 88 * MS, 0);
++    assert_eq!(retry.origin, PlanOrigin::RefreshStart(cost::Key::from_step(&cold)));
++    assert_eq!(retry.estimated_duration_ns(), 140 * MS);
++    assert_eq!(s.refresh_credit_ns(), refresh::CREDIT_CAP_NS - (88 * MS) as f64);
++    let winner = s.plan().unwrap();
++    assert_eq!((winner.batch_capacity, winner.origin), (4, PlanOrigin::Ordinary));
++    assert_eq!(winner.estimated_duration_ns(), 88 * MS);
++}
++
++#[test]
++fn funded_confirmation_defers_underfilled_retry_until_cohort_uses_larger_batch() {
++    let mut s = cold_engine(4, true);
++    s.configure_policy(PolicyConfig { token_fairness: 0.0, ..PolicyConfig::throughput() })
++        .unwrap();
++    s.speculative_graphs(&[(2, 1), (4, 1)]).unwrap();
++    let mut handles = Vec::new();
++    for id in 1..=4 {
++        handles.push(add_active_decoder(&mut s, id, 64, 1024));
++    }
++    let cold = measured_step(&mut s, 140 * MS, 0);
++    assert_eq!((cold.batch_capacity, cold.origin), (4, PlanOrigin::Discovery));
++
++    // Drop to 2 active decoders: the 2-row graph confirms at 58 ms and marks
++    // the 4-row single sample stale, but funded refresh must not spend credit
++    // retrying the 4-row graph while only 2 rows are active.
++    s.cancel(handles[2]).unwrap();
++    s.cancel(handles[3]).unwrap();
++    for _ in 0..4 {
++        let plan = measured_step(&mut s, 58 * MS, 0);
++        assert_eq!(plan.batch_capacity, 2);
++    }
++    while s.refresh_credit_ns() < refresh::CREDIT_CAP_NS {
++        let plan = measured_step(&mut s, 58 * MS, 0);
++        assert_eq!((plan.batch_capacity, plan.origin), (2, PlanOrigin::Ordinary));
++    }
++    assert!(s.now_ns < s.policy.estimate_ttl_ns);
++    for _ in 0..3 {
++        let plan = measured_step(&mut s, 58 * MS, 0);
++        assert_eq!((plan.batch_capacity, plan.origin), (2, PlanOrigin::Ordinary));
++        assert_eq!(s.refresh_credit_ns(), refresh::CREDIT_CAP_NS);
++    }
++
++    // Once 4 decoders are active again, the 4-row graph is no longer padding-dominated,
++    // so funded refresh immediately rechecks it with all 4 rows active.
++    add_active_decoder(&mut s, 5, 64, 1024);
++    add_active_decoder(&mut s, 6, 64, 1024);
++    let retry = measured_step(&mut s, 88 * MS, 0);
++    assert_eq!(retry.origin, PlanOrigin::RefreshStart(cost::Key::from_step(&cold)));
++    assert_eq!(retry.batch_capacity, 4);
++    assert_eq!(retry.lanes.len(), 4);
++    assert_eq!(retry.estimated_duration_ns(), 140 * MS);
++    assert_eq!(s.estimated_duration_ns(&retry), Some(88 * MS));
++    assert_eq!(s.refresh_credit_ns(), refresh::CREDIT_CAP_NS - (88 * MS) as f64);
++    let winner = s.plan().unwrap();
++    assert_eq!((winner.batch_capacity, winner.origin), (4, PlanOrigin::Ordinary));
++    assert_eq!(winner.estimated_duration_ns(), 88 * MS);
++}
++
+ #[test]
+ fn funded_stale_graph_recheck_recovers_a_poisoned_observation() {
+     let mut s = engine(1, true);

@@ -1,0 +1,428 @@
+diff --git a/docs/cli-design.md b/docs/cli-design.md
+index f1b30e27..29bf77bb 100644
+--- a/docs/cli-design.md
++++ b/docs/cli-design.md
+@@ -198,6 +198,12 @@ errors, and resolved values serialize into `PreparationManifest`.
+   Unified export variants apply their declared `strip_flags` and `extra_args`
+   to each child deployment's `explicit_flags` during planning and
+   `adjust_resolved` as well as child argv rewriting.
++- **GPU KV codec opt-out (`--no-gpu-kv-codec`, `export` only).** Omits the
++  embedded `kv_codec_gpu` cubin and skips the GPU KV codec CUDA Green Context
++  SM reservation during preparation so kernels tune and capture against the
++  full device SM count. Exported cores support `--lossless-kv-compression off`
++  and `cpu`; enabling `--lossless-kv-compression gpu` later requires
++  re-exporting without `--no-gpu-kv-codec`.
+ - **Speculative catalogs.** Complete programs are identified by `(B, D, W, P)`
+   (request capacity, actual proposal draws, per-request width, aggregate target
+   rows); standalone proposal/verification graphs are not loadable. `--no-mtp`
+diff --git a/docs/model-preparation.md b/docs/model-preparation.md
+index 98037804..e66e017b 100644
+--- a/docs/model-preparation.md
++++ b/docs/model-preparation.md
+@@ -66,8 +66,9 @@ OpenSSL headers, Python headers, and liburing headers (on Ubuntu:
+ `sudo apt-get install build-essential cmake ninja-build pkg-config protobuf-compiler libssl-dev python3-dev liburing-dev`).
+ Windows builds also need Perl for bundled static OpenSSL (resulting binaries
+ need no OpenSSL DLLs); JPEG decoding builds bundled libjpeg-turbo. Preparation
+-needs the CUDA toolkit (`nvcc`, CUPTI); export compiles the GPU KV-cache codec
+-(`kv_codec_gpu.cu`) with `nvcc`, caching cubins under
++needs the CUDA toolkit (`nvcc`, CUPTI); unless `--no-gpu-kv-codec` is passed,
++export compiles the GPU KV-cache codec (`kv_codec_gpu.cu`) with `nvcc`, caching
++cubins under
+ `[paths] kernel_cache/kv_codec` or a private mode-`0700` fallback under
+ `$TMPDIR`. `[paths] cuda` selects a toolkit directory; otherwise non-Windows
+ hosts follow `CUDA_HOME` and `/usr/local/cuda` rules in
+diff --git a/docs/prefix-cache-offload.md b/docs/prefix-cache-offload.md
+index 080ded40..5be5b9b3 100644
+--- a/docs/prefix-cache-offload.md
++++ b/docs/prefix-cache-offload.md
+@@ -49,7 +49,13 @@ Ignition export into a cubin stored in the signed core as
+ `CodecLayout.gpu_module`, loaded lazily via `cuModuleLoadData` only in `gpu`
+ mode (no CUDA compiler needed for `cargo` builds; `CUDA_DISABLE_JIT=1` honored;
+ cores lacking `gpu_module` support `off`/`cpu` and fail `gpu` at startup
+-suggesting `cpu` or re-export). During export of paged-KV recipes, Ignition
++suggesting `cpu` or re-export). Passing `--no-gpu-kv-codec` to `ignition export`
++omits the embedded `kv_codec_gpu` cubin and skips the GPU KV codec SM
++reservation so preparation tunes and captures against the full device SM count
++(useful on small-SM unified-memory GPUs where `off` or `cpu` KV compression is
++used; enabling `--lossless-kv-compression gpu` later requires re-exporting
++without `--no-gpu-kv-codec`). When GPU KV codec embedding is enabled (the default for paged-KV
++recipes), Ignition
+ queries the device's CUDA SM resource alignment (`cuDeviceGetDevResource`) and
+ caps the active preparation SM budget to the compute SMs remaining after
+ reserving the aligned GPU KV codec partition (matching Helios's
+diff --git a/ignition/cli/__init__.py b/ignition/cli/__init__.py
+index 585a97b3..ae21e1d0 100644
+--- a/ignition/cli/__init__.py
++++ b/ignition/cli/__init__.py
+@@ -190,6 +190,10 @@ def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> arg
+                            help="comma-separated tensor-parallel sizes to export into one shared core, e.g. 1,2,4")
+     exporting.add_argument("--fail-on-divergence", action="store_true",
+                            help="fail unified multi-TP export if any shared or partitioned tensor diverges across deployments")
++    exporting.add_argument("--no-gpu-kv-codec", action="store_true",
++                           help="omit embedded GPU KV-cache codec kernels and do not reserve their CUDA Green"
++                                " Context SM partition during preparation; exported cores support"
++                                " --lossless-kv-compression off and cpu")
+     exporting.add_argument("--_export-destination", dest="export_destination", type=Path,
+                            help=argparse.SUPPRESS)
+     exporting.add_argument("--_lcm-shards", dest="lcm_shards", type=int,
+diff --git a/ignition/cli/serve.py b/ignition/cli/serve.py
+index 37b2d11e..1f07313f 100644
+--- a/ignition/cli/serve.py
++++ b/ignition/cli/serve.py
+@@ -976,12 +976,14 @@ def export(args) -> int:
+         and reuse_weights is None
+         else cache
+     )
++    embed_gpu_kv_codec = not bool(getattr(args, 'no_gpu_kv_codec', False))
+     with export_options(export_cache, no_weights=getattr(args, 'no_weights', False) or reuse_weights is not None,
+                         reuse_weights=reuse_weights,
+                         kernel_cache=configuration.directory('kernel_cache'),
+                         lcm_atom_dir=getattr(args, 'lcm_atom_dir', None),
+                         lcm_shards=getattr(args, 'lcm_shards', None),
+-                        reserve_kv_codec_sms=getattr(model.recipe, 'page_tokens', 0) > 0):
++                        reserve_kv_codec_sms=getattr(model.recipe, 'page_tokens', 0) > 0 and embed_gpu_kv_codec,
++                        embed_gpu_kv_codec=embed_gpu_kv_codec):
+         prepare = _export_hosts if args.ranks > 1 else _prepare
+         kwargs = {} if destination is None else {"destination": destination}
+         if weight_source is not None:
+diff --git a/ignition/preparation/core_snapshot.py b/ignition/preparation/core_snapshot.py
+index 94f10791..bbd6fa9e 100644
+--- a/ignition/preparation/core_snapshot.py
++++ b/ignition/preparation/core_snapshot.py
+@@ -23,6 +23,13 @@ class ExportOptions:
+     lcm_atom_dir: Path | None = None
+     lcm_shards: int | None = None
+     reserve_kv_codec_sms: bool = False
++    embed_gpu_kv_codec: bool = True
++
++    def __post_init__(self) -> None:
++        if self.reserve_kv_codec_sms and not self.embed_gpu_kv_codec:
++            raise ValueError(
++                "ExportOptions cannot reserve KV codec SMs when embed_gpu_kv_codec is False"
++            )
+ 
+ 
+ def current_lcm_shards() -> int | None:
+@@ -34,7 +41,15 @@ def current_lcm_shards() -> int | None:
+ def should_reserve_kv_codec_sms() -> bool:
+     """Return True when the active export reserves SMs for the GPU KV codec partition."""
+     opts = _OPTIONS.get()
+-    return bool(opts is not None and opts.reserve_kv_codec_sms)
++    return bool(
++        opts is not None and opts.reserve_kv_codec_sms and opts.embed_gpu_kv_codec
++    )
++
++
++def should_embed_gpu_kv_codec() -> bool:
++    """Return True when the active export compiles and embeds GPU KV codec kernels."""
++    opts = _OPTIONS.get()
++    return True if opts is None else bool(opts.embed_gpu_kv_codec)
+ 
+ 
+ @contextmanager
+@@ -52,7 +67,8 @@ def bind_export_options(options: ExportOptions | None):
+ 
+ @contextmanager
+ def export_options(cache, *, no_weights=False, reuse_weights=None, kernel_cache=None, remote_cache=False,
+-                   lcm_atom_dir=None, lcm_shards=None, reserve_kv_codec_sms=False):
++                   lcm_atom_dir=None, lcm_shards=None, reserve_kv_codec_sms=False,
++                   embed_gpu_kv_codec=True):
+     token = _OPTIONS.set(
+         ExportOptions(
+             None if cache is None else Path(cache),
+@@ -63,6 +79,7 @@ def export_options(cache, *, no_weights=False, reuse_weights=None, kernel_cache=
+             None if lcm_atom_dir is None else Path(lcm_atom_dir),
+             lcm_shards,
+             bool(reserve_kv_codec_sms),
++            bool(embed_gpu_kv_codec),
+         )
+     )
+     try:
+diff --git a/ignition/preparation/rebuild_manifest.py b/ignition/preparation/rebuild_manifest.py
+index 17c53d2a..0a30e7fa 100644
+--- a/ignition/preparation/rebuild_manifest.py
++++ b/ignition/preparation/rebuild_manifest.py
+@@ -431,12 +431,15 @@ def _members(value):
+     return [(f'.{field.name}', getattr(value, field.name)) for field in fields(value)]
+ 
+ 
+-def reproduction_arguments(model, plan, *, compiled_forwards=None, multi_host=None, prog=None):
++def reproduction_arguments(
++    model, plan, *, compiled_forwards=None, multi_host=None, prog=None, embed_gpu_kv_codec=None,
++):
+     """Build canonical `<prog> export` arguments reproducing `plan` without host-local paths."""
+     from dataclasses import replace
+     from pathlib import Path
+     from ignition.parameters import ParameterContext
+     from ignition.registry import current_prog
++    from .core_snapshot import should_embed_gpu_kv_codec
+ 
+     if model.directory is not None:
+         target = Path(model.directory).name
+@@ -463,7 +466,11 @@ def reproduction_arguments(model, plan, *, compiled_forwards=None, multi_host=No
+         world_size=plan.world_size,
+     )
+     program = current_prog() if prog is None else prog
+-    return [program, 'export', target, *params.reproduction_args(context)]
++    embed_codec = (
++        should_embed_gpu_kv_codec() if embed_gpu_kv_codec is None else bool(embed_gpu_kv_codec)
++    )
++    export_flags = [] if embed_codec else ['--no-gpu-kv-codec']
++    return [program, 'export', target, *export_flags, *params.reproduction_args(context)]
+ 
+ 
+ SCOPE_DEPLOYMENT = 'PREPARATION_PARAMETER_SCOPE_DEPLOYMENT'
+diff --git a/ignition/preparation/runtime_core.py b/ignition/preparation/runtime_core.py
+index 9a5a8f95..fa24d306 100644
+--- a/ignition/preparation/runtime_core.py
++++ b/ignition/preparation/runtime_core.py
+@@ -476,7 +476,7 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
+     """Hand captured handles and preparation metadata to the native exporter."""
+     import flare_heliopause
+     from .tensor_metadata import live_metadata
+-    from .core_snapshot import _OPTIONS
++    from .core_snapshot import _OPTIONS, should_embed_gpu_kv_codec
+     from .rebuild_manifest import rebuild_weights_metadata, weight_payload_request
+     from .host_memory import release_unused
+     from .memory_inventory import collect_inventory, print_inventory, summarize_cuda_segments
+@@ -573,7 +573,7 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
+         and isinstance(model_contract.get("cache"), dict)
+         and bool(model_contract["cache"].get("codec_layout"))
+     )
+-    if has_codec_layout:
++    if has_codec_layout and should_embed_gpu_kv_codec():
+         from .kv_codec import (
+             GPU_CODEC_MODULE_NAME,
+             codec_sm_headroom_warning,
+diff --git a/tests/preparation/test_host_ranks.py b/tests/preparation/test_host_ranks.py
+index 5fc38335..1f8793e0 100644
+--- a/tests/preparation/test_host_ranks.py
++++ b/tests/preparation/test_host_ranks.py
+@@ -688,7 +688,10 @@ def test_serve_peer_remaps_kernel_cache_and_forwards_export_options(tmp_path, mo
+ 
+ 
+ @pytest.mark.parametrize("cache_enabled", [True, False])
+-def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(tmp_path, monkeypatch, cache_enabled):
++@pytest.mark.parametrize("gpu_kv_codec_enabled", [True, False])
++def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(
++    tmp_path, monkeypatch, cache_enabled, gpu_kv_codec_enabled,
++):
+     import contextlib
+     import signal
+     from pathlib import Path
+@@ -711,6 +714,7 @@ def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(tm
+         observed["prep_atom_dir"] = None if active is None else active.lcm_atom_dir
+         observed["prep_kernel_cache"] = None if active is None else active.kernel_cache
+         observed["prep_reserve_kv_codec_sms"] = core_snapshot.should_reserve_kv_codec_sms()
++        observed["prep_embed_gpu_kv_codec"] = core_snapshot.should_embed_gpu_kv_codec()
+         return SimpleNamespace(
+             memory_report={},
+             manifest=lambda: None,
+@@ -764,6 +768,7 @@ def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(tm
+         observed["export_remote_cache"] = active.remote_cache
+         observed["export_kernel_cache"] = active.kernel_cache
+         observed["export_reserve_kv_codec_sms"] = core_snapshot.should_reserve_kv_codec_sms()
++        observed["export_embed_gpu_kv_codec"] = core_snapshot.should_embed_gpu_kv_codec()
+         observed["export_progress"] = kwargs.get("progress")
+         return SimpleNamespace(memory_inventory={}, native_output=None, owners=("model",))
+ 
+@@ -774,7 +779,8 @@ def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(tm
+         remote_cache=cache_enabled,
+         lcm_atom_dir=atom_dir,
+         lcm_shards=4,
+-        reserve_kv_codec_sms=True,
++        reserve_kv_codec_sms=gpu_kv_codec_enabled,
++        embed_gpu_kv_codec=gpu_kv_codec_enabled,
+     )
+     assignment = {
+         "config": BasePreparationConfig(kernel_cache=rank0_cache),
+@@ -825,9 +831,11 @@ def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(tm
+     assert (observed["prep_cache"] is not None) is cache_enabled
+     assert observed["prep_lcm_shards"] == 4
+     assert observed["prep_kernel_cache"] == Path(peer_cache)
+-    assert observed["prep_reserve_kv_codec_sms"] is True
++    assert observed["prep_reserve_kv_codec_sms"] is gpu_kv_codec_enabled
++    assert observed["prep_embed_gpu_kv_codec"] is gpu_kv_codec_enabled
+     assert observed["export_lcm_shards"] == 4
+-    assert observed["export_reserve_kv_codec_sms"] is True
++    assert observed["export_reserve_kv_codec_sms"] is gpu_kv_codec_enabled
++    assert observed["export_embed_gpu_kv_codec"] is gpu_kv_codec_enabled
+     assert observed["export_progress"] is peer_progress
+     assert (observed["export_cache"] is not None) is cache_enabled
+     assert observed["export_remote_cache"] is cache_enabled
+diff --git a/tests/test_kv_codec.py b/tests/test_kv_codec.py
+index a8ef7d66..0d0f1495 100644
+--- a/tests/test_kv_codec.py
++++ b/tests/test_kv_codec.py
+@@ -524,6 +524,138 @@ def test_cli_export_reserves_kv_codec_sms_only_for_paged_kv_recipes(monkeypatch,
+     assert _run_with_page_tokens(0) is False
+ 
+ 
++def test_cli_export_no_gpu_kv_codec_skips_sm_reservation_and_cubin(monkeypatch, tmp_path):
++    from ignition.cli import export_option_arities, serve
++    from ignition.preparation import kv_codec, runtime_core
++    from ignition.preparation.core_snapshot import (
++        _OPTIONS,
++        export_options,
++        should_embed_gpu_kv_codec,
++        should_reserve_kv_codec_sms,
++    )
++
++    assert "--no-gpu-kv-codec" in export_option_arities()
++
++    captured = []
++    recipe = SimpleNamespace(
++        export_repository=None,
++        page_tokens=64,
++        parameters=SimpleNamespace(
++            max_concurrency_limit=64,
++            unified_export_entries=lambda *_a, **_kw: None,
++        ),
++    )
++    resolved_model = SimpleNamespace(
++        recipe=recipe,
++        checkpoint=SimpleNamespace(alias="demo"),
++        model_id="demo",
++    )
++    cfg = SimpleNamespace(directory=lambda name: tmp_path / name)
++    monkeypatch.setattr(serve.Configuration, "load", staticmethod(lambda _p: cfg))
++    monkeypatch.setattr(serve, "_check_host_shape", lambda _a: None)
++    monkeypatch.setattr(serve, "resolve_model", lambda *_a, **_kw: resolved_model)
++    monkeypatch.setattr(serve, "_checkpoint_fabric", lambda _a: None)
++    monkeypatch.setattr(serve, "resolve_parameters", lambda *_a, **_kw: recipe.parameters)
++
++    def _fake_prepare(_args, **_kw):
++        opts = _OPTIONS.get()
++        captured.append((opts.reserve_kv_codec_sms, opts.embed_gpu_kv_codec, should_reserve_kv_codec_sms(), should_embed_gpu_kv_codec()))
++        return 0, SimpleNamespace(entry_path=tmp_path / "entry")
++
++    monkeypatch.setattr(serve, "_prepare", _fake_prepare)
++    args = SimpleNamespace(
++        config=None,
++        model="demo",
++        ranks=1,
++        tuning_gpus=None,
++        tp=None,
++        no_weights=False,
++        reuse_weights=False,
++        no_gpu_kv_codec=True,
++        export_destination=None,
++        lcm_atom_dir=None,
++        lcm_shards=None,
++        command="export",
++        max_concurrency=None,
++        gpus=None,
++        repo_id=None,
++        session_parent_pid=None,
++    )
++    assert serve.export(args) == 0
++    assert captured == [(False, False, False, False)]
++
++    import sys
++    import torch
++    from ignition.preparation import memory_inventory, provenance, tensor_metadata
++
++    compile_called = []
++    captured_requests = []
++    monkeypatch.setattr(
++        kv_codec,
++        "compile_gpu_codec_cubin",
++        lambda **_kw: compile_called.append(True) or (tmp_path / "unused.cubin"),
++    )
++    monkeypatch.setattr(torch.cuda, "memory_snapshot", lambda **_kw: [])
++    monkeypatch.setattr(tensor_metadata, "live_metadata", lambda *_a, **_kw: ([], []))
++    monkeypatch.setattr(provenance, "flush_finalizers", lambda: None)
++    monkeypatch.setattr(memory_inventory, "summarize_cuda_segments", lambda *_a, **_kw: {})
++    monkeypatch.setattr(memory_inventory, "collect_inventory", lambda *_a, **_kw: {})
++    monkeypatch.setattr(runtime_core, "_graphs", lambda *_a, **_kw: [])
++    monkeypatch.setattr(
++        runtime_core.RuntimeCore,
++        "_capture",
++        lambda self, req, *_a, **_kw: captured_requests.append(req) or setattr(self, "external", {}),
++    )
++    fake_heliopause = SimpleNamespace(
++        current_context=lambda: (0x1000, 0),
++        export_synchronize=lambda *_a, **_kw: None,
++    )
++    monkeypatch.setitem(sys.modules, "flare_heliopause", fake_heliopause)
++
++    storage = SimpleNamespace(
++        error=None,
++        has_unmapped_persistent=False,
++        dynamic_regions=(),
++        graph_pool=SimpleNamespace(id=(0, 1)),
++        device=0,
++        unused_ranges=lambda **_kw: [],
++        transports=(),
++        mappings={},
++        granularity=2 << 20,
++        peer_storage=None,
++        host_regions=(),
++        numeric_storage=None,
++        rank=0,
++        world=1,
++        local_ranks=1,
++        EXTERNAL_FLOOR=0,
++        integrated=True,
++    )
++    images = SimpleNamespace(allocations={}, native=None)
++    prepared = SimpleNamespace(
++        _consumed=False,
++        export_zero_ranges=(),
++        buffers={},
++        graphs={"prefill8192": SimpleNamespace(_flare_min_compute_sms=48)},
++        server_config={"model_contract": {"cache": {"codec_layout": {"revision": 1}}}},
++        export_manifest=lambda: {"graphs": []},
++        export_events={},
++        core_data=None,
++        persistent_workers=(),
++    )
++    with export_options(tmp_path, reserve_kv_codec_sms=False, embed_gpu_kv_codec=False):
++        with warnings.catch_warnings(record=True) as caught:
++            warnings.simplefilter("always")
++            runtime_core.export_model(prepared, images, storage, tmp_path / "rank0_nogpu", options={})
++    assert compile_called == []
++    assert [str(item.message) for item in caught] == []
++    assert len(captured_requests) == 1
++    req = captured_requests[0]
++    assert kv_codec.GPU_CODEC_MODULE_NAME not in req["modules"]
++    assert req["server"]["model_contract"]["cache"]["codec_layout"] == {"revision": 1}
++    assert "gpu_module" not in req["server"]["model_contract"]["cache"]["codec_layout"]
++
++
+ def test_query_and_reserve_codec_sm_budget_live_gpu():
+     import os
+     import torch
+@@ -551,3 +683,32 @@ def test_query_and_reserve_codec_sm_budget_live_gpu():
+         assert active_codec_sm_budget(0) == budget
+         assert get_active_sm_count(0) == min(baseline, budget.target_compute_sms)
+     assert get_active_sm_count(0) == baseline
++
++
++def test_export_options_rejects_reserving_codec_sms_without_embedding_and_records_repro_arg(tmp_path):
++    from ignition.parameters import RecipeParameters
++    from ignition.preparation.core_snapshot import ExportOptions, export_options
++    from ignition.preparation.rebuild_manifest import reproduction_arguments
++
++    with pytest.raises(ValueError, match="cannot reserve KV codec SMs"):
++        ExportOptions(None, reserve_kv_codec_sms=True, embed_gpu_kv_codec=False)
++
++    with pytest.raises(ValueError, match="cannot reserve KV codec SMs"):
++        with export_options(tmp_path, reserve_kv_codec_sms=True, embed_gpu_kv_codec=False):
++            pass
++
++    params = RecipeParameters()
++    model = SimpleNamespace(directory=None)
++    plan = SimpleNamespace(
++        checkpoint=SimpleNamespace(repository="org/demo", revision="a" * 40),
++        parameters=params,
++        recipe=SimpleNamespace(parameters=params, page_tokens=64),
++        gpus=(),
++        world_size=1,
++    )
++    default_repro = reproduction_arguments(model, plan, prog="ignition")
++    assert "--no-gpu-kv-codec" not in default_repro
++
++    with export_options(tmp_path, reserve_kv_codec_sms=False, embed_gpu_kv_codec=False):
++        nogpu_repro = reproduction_arguments(model, plan, prog="ignition")
++    assert "--no-gpu-kv-codec" in nogpu_repro
