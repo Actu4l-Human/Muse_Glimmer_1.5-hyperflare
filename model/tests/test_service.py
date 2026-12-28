@@ -71,6 +71,11 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if body.get("model") != model or not body.get("messages"):
             return self.send_error(400, "expected a chat for the served model")
+        # Glimmer's template ignores enable_thinking and reasons at xhigh unless asked otherwise.
+        if body.get("reasoning_effort", "xhigh") != "low" and body.get("max_tokens", 512) <= 16:
+            return self.reply({"choices": [{"message": {"role": "assistant", "content": "",
+                                                        "reasoning_content": "Let me think"},
+                                            "finish_reason": "length"}]})
         self.reply({"choices": [{"message": {"role": "assistant", "content": "OK",
                                            "reasoning_content": "I can answer this."},
                                  "finish_reason": "stop"}]})

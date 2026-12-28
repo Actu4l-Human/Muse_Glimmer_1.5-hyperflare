@@ -173,6 +173,15 @@ class ReadinessTest(unittest.TestCase):
         self.assertLess(time.monotonic() - start, .55)
         self.assertEqual([(path, auth) for path, auth, _ in server.requests if path == CHAT], [(CHAT, None)])
 
+    def test_model_fields_reach_only_the_readiness_chat(self):
+        server = self.serve(KEY)
+        probe(server.url, MODEL, KEY, 2, {'reasoning_effort': 'low', 'max_tokens': 512})
+        chats = [request for path, auth, request in server.requests if path == CHAT]
+        guard, answer = chats
+        self.assertEqual(guard['max_tokens'], 1)
+        self.assertNotIn('reasoning_effort', guard)
+        self.assertEqual((answer['reasoning_effort'], answer['max_tokens']), ('low', 512))
+        self.assertEqual(answer['messages'], [{'role': 'user', 'content': 'Reply with exactly OK.'}])
     def test_keyless_probe_does_not_use_ambient_key(self):
         server = self.serve()
         with patch.dict(os.environ, API_KEY='ambient-key'):

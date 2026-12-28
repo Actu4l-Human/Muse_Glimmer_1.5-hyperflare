@@ -141,6 +141,10 @@ def options():
         except (TypeError, tomllib.TOMLDecodeError) as error:
             raise LaunchError(f'model/launch.py server_config must return TOML text or None: {error}') from None
     args.server_config_path = Path(env['STATE_DIR']) / 'server.toml'
+    args.ready_chat = hooks.ready_request(args, env) if hasattr(hooks, 'ready_request') else None
+    if args.ready_chat is not None and (not isinstance(args.ready_chat, dict)
+                                        or {'model', 'messages', 'stream', 'n'}.intersection(args.ready_chat)):
+        raise LaunchError('model/launch.py ready_request must return a dict without model, messages, stream or n')
     return args
 
 
@@ -439,7 +443,7 @@ def precheck_port(args, active):
                 raise
 
 
-def watched_probe(url, model, key, remaining, check_exit):
+def watched_probe(url, model, key, remaining, check_exit, chat=None):
     # An accepted socket can outlive the listener PID. Watch the pidfd without
     # shortening the chat deadline for a live server or joining a stalled probe.
     done = Event()
@@ -448,7 +452,7 @@ def watched_probe(url, model, key, remaining, check_exit):
     def request():
         nonlocal error
         try:
-            probe(url, model, key, remaining)
+            probe(url, model, key, remaining, chat)
         except BaseException as exc:
             error = exc
         finally:
@@ -485,7 +489,7 @@ def ready(fd, pid, args, key, child=None):
         remaining = deadline - time.monotonic()
         if listening and remaining > 0:
             try:
-                watched_probe(url, args.model, key, remaining, check_exit)
+                watched_probe(url, args.model, key, remaining, check_exit, args.ready_chat)
             except ApiError as exc:
                 last = str(exc)
             else:

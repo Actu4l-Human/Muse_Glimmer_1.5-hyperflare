@@ -60,6 +60,11 @@ def server_config(args, env) -> str:
     return config_text(Path(env['STATE_DIR']), args.checkpoint_work)
 
 
+def ready_request(args, env) -> dict:
+    # The chat template ignores enable_thinking and defaults to xhigh reasoning, which
+    # spends the launcher's 16-token probe before any visible answer.
+    return {'reasoning_effort': 'low', 'max_tokens': 512}
+
 def required_flags(args, env) -> dict[str, str]:
     return {'--memory-limit': 'the Glimmer 40G memory limit',
             '--prefix-cache-memory': 'PREFIX_CACHE_MEMORY_GIB',

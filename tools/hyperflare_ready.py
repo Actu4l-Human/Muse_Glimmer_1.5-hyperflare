@@ -11,11 +11,13 @@ _MODELS = '/v1/models'
 _CHAT = '/v1/chat/completions'
 
 
-def probe(url: str, model: str, key: str, timeout: float) -> None:
+def probe(url: str, model: str, key: str, timeout: float, chat: dict | None = None) -> None:
     """Verify an awake server, the advertised model, and a real chat under one time budget.
 
     An empty key means no authentication; otherwise require an anonymous 401 from each
-    protected route before checking it with the supplied key. Raise client.ApiError if not ready.
+    protected route before checking it with the supplied key. chat adds or replaces request
+    fields of the final chat, for example a reasoning model's effort and token budget.
+    Raise client.ApiError if not ready.
     """
     with client.using_key(key):
         if not math.isfinite(timeout) or timeout <= 0:
@@ -63,7 +65,7 @@ def probe(url: str, model: str, key: str, timeout: float) -> None:
         reply = client._parse_whole(request_json(_CHAT, {
             'model': model, 'messages': [{'role': 'user', 'content': 'Reply with exactly OK.'}],
             'max_tokens': 16, 'temperature': 0, 'chat_template_kwargs': {'enable_thinking': False},
-        }))
+        } | (chat or {})))
         if reply.finish_reason not in ('stop', 'length') or not reply.content.strip() or client.degenerate(reply.content):
             raise client.ApiError(f'{_CHAT} did not return a completed, nonempty answer')
         deadline.remaining()

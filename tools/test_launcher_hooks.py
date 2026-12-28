@@ -41,10 +41,18 @@ else:
             'usage': {'prompt_tokens': 5, 'completion_tokens': 1, 'total_tokens': 6}},
     }
 
+    # A reasoning-first model spends a small token budget before any visible answer.
+    reasoning_first = Path(__file__).with_name('reasoning-first').exists()
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.rfile.read(int(self.headers.get('Content-Length') or 0))
-            body = json.dumps(replies[self.path.split('?')[0]]).encode()
+            raw = self.rfile.read(int(self.headers.get('Content-Length') or 0))
+            reply = replies[self.path.split('?')[0]]
+            request = json.loads(raw) if raw else {}
+            if reasoning_first and request.get('max_tokens', 0) < 64:
+                reply = dict(reply, choices=[{'index': 0, 'message': {'role': 'assistant', 'content': ''},
+                                              'finish_reason': 'length'}])
+            body = json.dumps(reply).encode()
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(body)))
@@ -191,6 +199,35 @@ class LauncherHookTests(unittest.TestCase):
         result = self.run_script('./start.sh', '--dry-run', FLARE_CORE='/core', DEMO_SERVER_CONFIG='[server')
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn('server_config must return TOML text or None', result.stderr)
+
+    def test_ready_request_lets_a_reasoning_first_model_pass_readiness(self):
+        flare = self.tmp / 'bin/flare'
+        flare.parent.mkdir()
+        flare.write_text(FAKE_FLARE)
+        flare.chmod(0o700)
+        flare.with_name('reasoning-first').touch()
+        core = self.tmp / 'core.safetensors'
+        core.write_bytes(b'core')
+        self.addCleanup(lambda: self.run_script('./stop.sh'))
+
+        def start(launch):
+            self.write_pack(launch=launch)
+            return self.run_script('./start.sh', FLARE_BIN=str(flare), FLARE_CORE=str(core), PREPARE='0',
+                                   PORT=str(free_port()), WAIT_TIMEOUT='3')
+
+        refused = start('')
+        self.assertEqual(refused.returncode, 1, refused.stdout)
+        self.assertIn('did not return a completed, nonempty answer', refused.stderr)
+        hook = 'def ready_request(args, env):\n    return {"reasoning_effort": "low", "max_tokens": 512}\n'
+        result = start(hook)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Hyperflare ready', result.stdout)
+
+    def test_ready_request_cannot_change_the_question(self):
+        self.write_pack(launch='def ready_request(args, env):\n    return {"messages": []}\n')
+        result = self.run_script('./start.sh', '--dry-run', FLARE_CORE='/core')
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('ready_request must return a dict without model, messages', result.stderr)
 
     def test_server_config_is_written_privately_and_a_change_requires_restart(self):
         self.write_pack(launch=self.SERVER_HOOK)
