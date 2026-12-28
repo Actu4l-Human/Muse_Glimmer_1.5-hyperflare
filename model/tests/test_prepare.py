@@ -86,6 +86,16 @@ class Records(unittest.TestCase):
         with patch.dict(os.environ, IGNITION_BIN='/opt/ignition'):
             self.assertNotEqual(marker(state, CONTROL), before)
 
+    def test_draft_exports_set_the_profile_verification_capacity(self):
+        for name, profile in PROFILES.items():
+            with self.subTest(profile=name):
+                args = profile.export_args()
+                if profile.drafts:
+                    self.assertIn('--speculative-token-capacity', args)
+                    self.assertEqual(args[args.index('--speculative-token-capacity') + 1], str(profile.rows))
+                else:
+                    self.assertNotIn('--speculative-token-capacity', args)
+
     def test_every_export_is_text_only_with_an_explicit_kv_dtype(self):
         for name, profile in PROFILES.items():
             with self.subTest(profile=name):

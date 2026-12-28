@@ -50,10 +50,8 @@ class Profile:
             args.extend(['--speculative-graph-budget', str(8 + len(depth.WIDTHS) - 2)])
         if not self.drafts:
             return [*args, '--no-mtp']
-        args.extend(['--mtp-draft-tokens', str(self.drafts), '--no-mtp-adaptive-verification'])
-        if self.rows != 16:
-            args.extend(['--speculative-token-capacity', str(self.rows)])
-        return args
+        return [*args, '--mtp-draft-tokens', str(self.drafts), '--no-mtp-adaptive-verification',
+                '--speculative-token-capacity', str(self.rows)]
 
     def exporter(self):
         if self.experiment == 'scale-layout':
