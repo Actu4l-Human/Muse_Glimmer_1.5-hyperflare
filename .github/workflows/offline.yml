@@ -11,7 +11,7 @@ permissions:
 jobs:
   verify:
     if: github.repository != 'Actu4l-Human/hyperflare-template'
-    runs-on: ubuntu-24.04
+    runs-on: "${{ contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.actor) && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.triggering_actor) && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.event.pull_request.user.login))) && format('local-{0}-{1}-{2}', 'ubuntu-24.04', github.run_id, github.run_attempt) || 'ubuntu-24.04' }}"
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -40,7 +40,7 @@ jobs:
 
   model:
     if: github.repository != 'Actu4l-Human/hyperflare-template'
-    runs-on: ubuntu-24.04
+    runs-on: "${{ contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.actor) && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.triggering_actor) && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.event.pull_request.user.login))) && format('local-{0}-{1}-{2}', 'ubuntu-24.04', github.run_id, github.run_attempt) || 'ubuntu-24.04' }}"
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -54,7 +54,7 @@ jobs:
 
   patches:
     if: github.repository != 'Actu4l-Human/hyperflare-template'
-    runs-on: ubuntu-24.04
+    runs-on: "${{ contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.actor) && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.triggering_actor) && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.event.pull_request.user.login))) && format('local-{0}-{1}-{2}', 'ubuntu-24.04', github.run_id, github.run_attempt) || 'ubuntu-24.04' }}"
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
